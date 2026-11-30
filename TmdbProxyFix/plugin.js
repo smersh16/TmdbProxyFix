@@ -57,6 +57,43 @@
         return json;
       }
 
+      // Склейка частей. Возвращает новый список или null, если условия не выполнены:
+      // у всех серий en-название «Title (N)», части идут подряд с (1), в каждой истории ≥ 2 частей,
+      // у частей 2+ нет кадра (still_path).
+      function mergeParts(eps, map, partRe) {
+        var list = eps.slice().sort(function (a, b) { return a.episode_number - b.episode_number; });
+        var groups = [];
+
+        for (var i = 0; i < list.length; i++) {
+          var e = list[i], x = map[e.episode_number];
+          var p = x && x.name && x.name.match(partRe);
+          if (!p) return null;
+
+          var g = groups[groups.length - 1], n = parseInt(p[2]);
+          if (g && g.base == p[1] && n == g.eps.length + 1) {
+            if (e.still_path || x.still_path) return null;
+            g.eps.push(e);
+          }
+          else if (n == 1) groups.push({ base: p[1], eps: [e] });
+          else return null;
+        }
+
+        if (!groups.length) return null;
+        for (var j = 0; j < groups.length; j++) if (groups[j].eps.length < 2) return null;
+
+        return groups.map(function (g, idx) {
+          var first = g.eps[0], r = {};
+          for (var k in first) r[k] = first[k];
+
+          var x = map[first.episode_number];
+          r.episode_number = idx + 1;
+          r.name = !isStub(first.name) ? first.name.replace(/[\s.]+$/, '').replace(partRe, '$1') : g.base;
+          if (!r.overview && x && x.overview) r.overview = x.overview;
+          r.runtime = g.eps.reduce(function (t, e) { return t + (e.runtime || 0); }, 0) || first.runtime;
+          return r;
+        });
+      }
+
       src.get = function (method, params, oncomplete, onerror) {
         var m = typeof method == 'string' && method.match(/^tv\/(\d+)\/season\/(\d+)$/);
         if (!m || (params && params.langs)) return origGet.apply(this, arguments);
@@ -68,7 +105,8 @@
             unsplit(json, season);
 
             var eps = json && json.episodes;
-            var need = eps && eps.filter(function (e) { return isStub(e.name); });
+            // en нужен для заглушек и для проверки склейки частей (у вставленных частей нет кадра)
+            var need = eps && eps.filter(function (e) { return isStub(e.name) || !e.still_path; });
 
             if (!need || !need.length || (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0) return oncomplete(json);
 
@@ -78,9 +116,18 @@
                 var map = {};
                 (en.episodes || []).forEach(function (e) { map[e.episode_number] = e; });
 
-                // Многосерийные истории: en «Title (1)», «Title (2)»; русское название есть только у одной части.
-                // Берём его как основу: «Смерть в эфире (2)».
                 var partRe = /^(.*\S)\s*\((\d+)\)\s*$/;
+
+                // Сезон, где каждая серия TMDB разбита на части «Title (1)», «Title (2)», а у частей 2+ нет кадра
+                // (пример: The Chelsea Detective, сезоны 3–4: 8 частей по 45 мин вместо 4 серий по 90).
+                // Склеиваем части в одну серию с нумерацией 1..N, как у балансеров.
+                var merged = mergeParts(eps, map, partRe);
+                if (merged) {
+                  json.episodes = merged;
+                  return oncomplete(json);
+                }
+
+                // Многосерийные истории: русское название есть только у одной части — «Смерть в эфире (2)».
                 var ruBase = {};
                 eps.forEach(function (e) {
                   var x = map[e.episode_number];

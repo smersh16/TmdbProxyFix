@@ -78,10 +78,23 @@
                 var map = {};
                 (en.episodes || []).forEach(function (e) { map[e.episode_number] = e; });
 
+                // Многосерийные истории: en «Title (1)», «Title (2)»; русское название есть только у одной части.
+                // Берём его как основу: «Смерть в эфире (2)».
+                var partRe = /^(.*\S)\s*\((\d+)\)\s*$/;
+                var ruBase = {};
+                eps.forEach(function (e) {
+                  var x = map[e.episode_number];
+                  var p = x && x.name && x.name.match(partRe);
+                  if (p && !isStub(e.name) && !ruBase[p[1]]) ruBase[p[1]] = e.name.replace(/[\s.]+$/, '').replace(partRe, '$1');
+                });
+
                 eps.forEach(function (e) {
                   var x = map[e.episode_number];
                   if (!x) return;
-                  if (isStub(e.name) && x.name && !isStub(x.name)) e.name = x.name;
+                  if (isStub(e.name) && x.name && !isStub(x.name)) {
+                    var p = x.name.match(partRe);
+                    e.name = p && ruBase[p[1]] ? ruBase[p[1]] + ' (' + p[2] + ')' : x.name;
+                  }
                   if (!e.overview && x.overview) e.overview = x.overview;
                 });
               } catch (err) { }

@@ -94,32 +94,10 @@
         });
       }
 
-      // Карточка, из которой открыт список серий (Online: activity.movie, полная карточка: activity.card).
-      function currentCard(tmdbId) {
-        try {
-          var a = Lampa.Activity.active();
-          var c = a && (a.movie || a.card);
-          if (c && (String(c.id) == String(tmdbId) || String(c.tmdb_id) == String(tmdbId))) return c;
-        } catch (err) { }
-        return null;
-      }
-
-      // Только аниме (японская, китайская, корейская анимация): для остальных сериалов запрос к серверу не делается.
-      function isAnime(card) {
-        if (!card || ['ja', 'zh', 'ko'].indexOf(card.original_language) == -1) return false;
-        var ids = (card.genres || []).map(function (g) { return g.id; }).concat(card.genre_ids || []);
-        if (ids.indexOf(16) != -1) return true;
-        var kw = card.keywords && card.keywords.results;
-        return !!(kw && kw.some(function (k) { return k.name == 'anime'; }));
-      }
-
-      // Русские названия с ivi (сервер берёт ссылку на ivi у тайтла на Shikimori; без ссылки ivi не используется).
-      // Запрос только для аниме, открытого из карточки; иначе сразу дальше, без обращения к серверу.
+      // Русские названия с ivi. Сервер сам проверяет по TMDB, что это аниме, и берёт ссылку на ivi у тайтла
+      // на Shikimori; без ссылки ivi не используется. Для не-аниме сервер сразу отвечает пусто.
       // Подставляются только вместо заглушек и только если число серий на ivi совпадает с TMDB.
       function iviNames(tmdbId, season, eps, done) {
-        var card = currentCard(tmdbId);
-        if (!isAnime(card)) return done();
-
         var finished = false;
         function finish() {
           if (finished) return;
@@ -130,11 +108,7 @@
         var timer = setTimeout(finish, 10000);
         var net = new Lampa.Reguest();
         net.timeout(10000);
-        // Названия и год из карточки: серверу не нужно запрашивать их у TMDB.
-        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season +
-          '&title=' + encodeURIComponent(card.name || card.title || '') +
-          '&original_title=' + encodeURIComponent(card.original_name || card.original_title || '') +
-          '&year=' + ((card.first_air_date || card.release_date || '') + '').slice(0, 4);
+        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season;
 
         net.silent(account(url), function (r) {
           clearTimeout(timer);

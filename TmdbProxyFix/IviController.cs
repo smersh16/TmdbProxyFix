@@ -17,6 +17,8 @@ using System.Web;
 namespace TmdbProxy;
 
 // Русские названия серий с ivi для сезонов, где TMDB отдаёт заглушки «Эпизод N».
+// Только для аниме: по TMDB tv/{id} язык оригинала ja/zh/ko и жанр «Анимация» (16) или ключевое слово anime;
+// для остальных сериалов Shikimori не опрашивается.
 // ivi берётся только если у тайтла на Shikimori есть ссылка kind=ivi (externalLinks);
 // сам ivi не ищется. Ответ: {"count": число серий на ivi, "names": {"номер": "название"}},
 // заглушки ivi («Серия N») в names не попадают. Пустой ответ: {"count":0,"names":{}}.
@@ -55,7 +57,7 @@ public class TmdbIviController : BaseController
 
     [HttpGet]
     [Route("tmdbfix/ivi")]
-    async public Task<ActionResult> Ivi(long tmdb_id, int season, string title, string original_title, int year)
+    async public Task<ActionResult> Ivi(long tmdb_id, int season)
     {
         if (tmdb_id <= 0 || season <= 0)
             return JsonText(EmptyJson);
@@ -73,7 +75,7 @@ public class TmdbIviController : BaseController
         {
             if (!inflight.TryGetValue(key, out task))
             {
-                task = Load(key, tmdb_id, season, title, original_title, year);
+                task = Load(key, tmdb_id, season);
                 inflight[key] = task;
                 owner = true;
             }
@@ -93,14 +95,14 @@ public class TmdbIviController : BaseController
         }
     }
 
-    async Task<string> Load(string key, long tmdb_id, int season, string title, string original_title, int year)
+    async Task<string> Load(string key, long tmdb_id, int season)
     {
         string json = EmptyJson;
         TimeSpan lifetime = cacheLifetime;
 
         try
         {
-            string iviBase = await FindIviBase(tmdb_id, title, original_title, year);
+            string iviBase = await FindIviBase(tmdb_id);
             if (iviBase == null && searchFailed)
                 lifetime = errorCacheLifetime;
             else if (iviBase != null)
@@ -133,24 +135,21 @@ public class TmdbIviController : BaseController
     #region Shikimori
     // Тайтл на Shikimori ищется по названиям TMDB (ru, оригинальное, en) с точным совпадением
     // и годом ±1, как в модуле Lampac.Shikimori. Возвращает адрес страницы ivi без /seasonN
-    // или null, если тайтл не найден или ссылки на ivi нет.
-    // Названия и год обычно приходят из карточки Lampa; TMDB запрашивается, только если их нет.
-    async Task<string> FindIviBase(long tmdbId, string title, string originalTitle, int year)
+    // или null, если это не аниме, тайтл не найден или ссылки на ivi нет.
+    async Task<string> FindIviBase(long tmdbId)
     {
-        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(originalTitle))
+        var ru = await GetTmdbTv(tmdbId, "ru");
+        if (ru == null)
         {
-            var ru = await GetTmdbTv(tmdbId, "ru");
-            if (ru == null)
-            {
-                searchFailed = true;
-                return null;
-            }
-
-            title = ru.Name;
-            originalTitle = ru.OriginalName;
-            if (year <= 0 && !string.IsNullOrEmpty(ru.FirstAirDate) && ru.FirstAirDate.Length >= 4 && int.TryParse(ru.FirstAirDate[..4], out int y))
-                year = y;
+            searchFailed = true;
+            return null;
         }
+
+        if (!IsAnime(ru))
+            return null;
+
+        string title = ru.Name, originalTitle = ru.OriginalName;
+        int year = !string.IsNullOrEmpty(ru.FirstAirDate) && ru.FirstAirDate.Length >= 4 && int.TryParse(ru.FirstAirDate[..4], out int y) ? y : 0;
 
         var queries = new List<string>();
         void add(string q)
@@ -300,16 +299,52 @@ public class TmdbIviController : BaseController
     #endregion
 
     #region TMDB
+    static readonly string[] animeLanguages = { "ja", "zh", "ko" };
+    static readonly Dictionary<string, (TmdbTvInfo Tv, DateTime ExpiresAt)> tmdbCache = new();
+
+    static bool IsAnime(TmdbTvInfo tv)
+    {
+        if (tv == null || !animeLanguages.Contains(tv.OriginalLanguage))
+            return false;
+
+        return (tv.Genres != null && tv.Genres.Any(g => g?.Id == 16)) ||
+               (tv.Keywords?.Results != null && tv.Keywords.Results.Any(k => string.Equals(k?.Name, "anime", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    // Кеш 12 ч на тайтл: сезоны одного сериала используют один ответ.
     static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
     {
+        string key = $"{tmdbId}:{language}";
+        lock (tmdbCache)
+        {
+            if (tmdbCache.TryGetValue(key, out var c) && c.ExpiresAt > DateTime.UtcNow)
+                return c.Tv;
+        }
+
         string apiKey = CoreInit.conf?.cub?.api_key;
         if (string.IsNullOrWhiteSpace(apiKey))
             return null;
 
+        var proxyManager = ModInit.conf.proxyapi?.useproxy == true
+            ? new ProxyManager("tmdb_api", ModInit.conf.proxyapi)
+            : null;
+
         var (tv, _) = await Http.BaseGetAsync<TmdbTvInfo>(
-            $"https://api.themoviedb.org/3/tv/{tmdbId}?api_key={apiKey}&language={language}",
+            $"https://api.themoviedb.org/3/tv/{tmdbId}?api_key={apiKey}&language={language}&append_to_response=keywords",
             timeoutSeconds: 10,
+            proxy: proxyManager?.Get(),
             textJson: true);
+
+        if (tv != null)
+        {
+            lock (tmdbCache)
+            {
+                if (tmdbCache.Count >= 1000)
+                    tmdbCache.Clear();
+
+                tmdbCache[key] = (tv, DateTime.UtcNow.Add(cacheLifetime));
+            }
+        }
 
         return tv;
     }
@@ -360,6 +395,20 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("name")] public string Name { get; set; }
         [JsonPropertyName("original_name")] public string OriginalName { get; set; }
         [JsonPropertyName("first_air_date")] public string FirstAirDate { get; set; }
+        [JsonPropertyName("original_language")] public string OriginalLanguage { get; set; }
+        [JsonPropertyName("genres")] public List<TmdbNamed> Genres { get; set; }
+        [JsonPropertyName("keywords")] public TmdbKeywords Keywords { get; set; }
+    }
+
+    sealed class TmdbNamed
+    {
+        [JsonPropertyName("id")] public int Id { get; set; }
+        [JsonPropertyName("name")] public string Name { get; set; }
+    }
+
+    sealed class TmdbKeywords
+    {
+        [JsonPropertyName("results")] public List<TmdbNamed> Results { get; set; }
     }
 
     sealed class GqlResponse

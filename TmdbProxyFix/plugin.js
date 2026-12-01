@@ -94,9 +94,32 @@
         });
       }
 
+      // Карточка, из которой открыт список серий (Online: activity.movie, полная карточка: activity.card).
+      function currentCard(tmdbId) {
+        try {
+          var a = Lampa.Activity.active();
+          var c = a && (a.movie || a.card);
+          if (c && (String(c.id) == String(tmdbId) || String(c.tmdb_id) == String(tmdbId))) return c;
+        } catch (err) { }
+        return null;
+      }
+
+      // Только аниме (японская, китайская, корейская анимация): для остальных сериалов запрос к серверу не делается.
+      function isAnime(card) {
+        if (!card || ['ja', 'zh', 'ko'].indexOf(card.original_language) == -1) return false;
+        var ids = (card.genres || []).map(function (g) { return g.id; }).concat(card.genre_ids || []);
+        if (ids.indexOf(16) != -1) return true;
+        var kw = card.keywords && card.keywords.results;
+        return !!(kw && kw.some(function (k) { return k.name == 'anime'; }));
+      }
+
       // Русские названия с ivi (сервер берёт ссылку на ivi у тайтла на Shikimori; без ссылки ivi не используется).
+      // Запрос только для аниме, открытого из карточки; иначе сразу дальше, без обращения к серверу.
       // Подставляются только вместо заглушек и только если число серий на ivi совпадает с TMDB.
       function iviNames(tmdbId, season, eps, done) {
+        var card = currentCard(tmdbId);
+        if (!isAnime(card)) return done();
+
         var finished = false;
         function finish() {
           if (finished) return;
@@ -107,7 +130,13 @@
         var timer = setTimeout(finish, 10000);
         var net = new Lampa.Reguest();
         net.timeout(10000);
-        net.silent(account('{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season), function (r) {
+        // Названия и год из карточки: серверу не нужно запрашивать их у TMDB.
+        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season +
+          '&title=' + encodeURIComponent(card.name || card.title || '') +
+          '&original_title=' + encodeURIComponent(card.original_name || card.original_title || '') +
+          '&year=' + ((card.first_air_date || card.release_date || '') + '').slice(0, 4);
+
+        net.silent(account(url), function (r) {
           clearTimeout(timer);
           try {
             if (r && r.names && r.count == eps.length) {
@@ -145,7 +174,8 @@
             var langEn = (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0;
 
             // Порядок источников названий: TMDB на языке интерфейса -> ivi -> TMDB en-US.
-            if (eps && eps.length && !langEn && eps.some(function (e) { return isStub(e.name); }))
+            // Сезон 0 (спецвыпуски) на ivi не ищется.
+            if (season > 0 && eps && eps.length && !langEn && eps.some(function (e) { return isStub(e.name); }))
               iviNames(m[1], season, eps, withEnglish);
             else
               withEnglish();
@@ -155,10 +185,12 @@
 
           function withEnglish() {
             try {
-              // en нужен для заглушек и для проверки склейки частей (у вставленных частей нет кадра)
-              var need = eps && eps.filter(function (e) { return isStub(e.name) || !e.still_path; });
+              // en нужен для заглушек и для проверки склейки частей. Склейка возможна, только если
+              // у частей 2+ нет кадра, то есть кадра нет минимум у половины серий; иначе en не запрашивается.
+              var stubs = eps ? eps.filter(function (e) { return isStub(e.name); }).length : 0;
+              var noStill = eps ? eps.filter(function (e) { return !e.still_path; }).length : 0;
 
-              if (!need || !need.length || langEn) return oncomplete(json);
+              if (!eps || !eps.length || langEn || (!stubs && noStill * 2 < eps.length)) return oncomplete(json);
 
               origGet.call(self, method, { langs: 'en-US' }, function (en) {
                 try {

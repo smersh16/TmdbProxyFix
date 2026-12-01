@@ -38,6 +38,9 @@ public class TmdbIviController : BaseController
     static readonly TimeSpan cacheLifetime = TimeSpan.FromHours(12);
     static readonly TimeSpan errorCacheLifetime = TimeSpan.FromMinutes(30);
 
+    // Одновременные запросы одного сезона ждут один общий поиск, а не повторяют его.
+    static readonly Dictionary<string, Task<string>> inflight = new();
+
     // TMDB или поиск Shikimori не ответили (обычно 429): пустой результат кешируется ненадолго.
     bool searchFailed;
 
@@ -52,7 +55,7 @@ public class TmdbIviController : BaseController
 
     [HttpGet]
     [Route("tmdbfix/ivi")]
-    async public Task<ActionResult> Ivi(long tmdb_id, int season)
+    async public Task<ActionResult> Ivi(long tmdb_id, int season, string title, string original_title, int year)
     {
         if (tmdb_id <= 0 || season <= 0)
             return JsonText(EmptyJson);
@@ -64,12 +67,40 @@ public class TmdbIviController : BaseController
                 return JsonText(c.Json);
         }
 
+        Task<string> task;
+        bool owner = false;
+        lock (inflight)
+        {
+            if (!inflight.TryGetValue(key, out task))
+            {
+                task = Load(key, tmdb_id, season, title, original_title, year);
+                inflight[key] = task;
+                owner = true;
+            }
+        }
+
+        try
+        {
+            return JsonText(await task);
+        }
+        finally
+        {
+            if (owner)
+            {
+                lock (inflight)
+                    inflight.Remove(key);
+            }
+        }
+    }
+
+    async Task<string> Load(string key, long tmdb_id, int season, string title, string original_title, int year)
+    {
         string json = EmptyJson;
         TimeSpan lifetime = cacheLifetime;
 
         try
         {
-            string iviBase = await FindIviBase(tmdb_id);
+            string iviBase = await FindIviBase(tmdb_id, title, original_title, year);
             if (iviBase == null && searchFailed)
                 lifetime = errorCacheLifetime;
             else if (iviBase != null)
@@ -94,7 +125,7 @@ public class TmdbIviController : BaseController
             cache[key] = (json, DateTime.UtcNow.Add(lifetime));
         }
 
-        return JsonText(json);
+        return json;
     }
 
     ActionResult JsonText(string json) => ContentTo(json, "application/json; charset=utf-8");
@@ -103,16 +134,23 @@ public class TmdbIviController : BaseController
     // Тайтл на Shikimori ищется по названиям TMDB (ru, оригинальное, en) с точным совпадением
     // и годом ±1, как в модуле Lampac.Shikimori. Возвращает адрес страницы ivi без /seasonN
     // или null, если тайтл не найден или ссылки на ivi нет.
-    async Task<string> FindIviBase(long tmdbId)
+    // Названия и год обычно приходят из карточки Lampa; TMDB запрашивается, только если их нет.
+    async Task<string> FindIviBase(long tmdbId, string title, string originalTitle, int year)
     {
-        var ru = await GetTmdbTv(tmdbId, "ru");
-        if (ru == null)
+        if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(originalTitle))
         {
-            searchFailed = true;
-            return null;
-        }
+            var ru = await GetTmdbTv(tmdbId, "ru");
+            if (ru == null)
+            {
+                searchFailed = true;
+                return null;
+            }
 
-        int year = !string.IsNullOrEmpty(ru.FirstAirDate) && ru.FirstAirDate.Length >= 4 && int.TryParse(ru.FirstAirDate[..4], out int y) ? y : 0;
+            title = ru.Name;
+            originalTitle = ru.OriginalName;
+            if (year <= 0 && !string.IsNullOrEmpty(ru.FirstAirDate) && ru.FirstAirDate.Length >= 4 && int.TryParse(ru.FirstAirDate[..4], out int y))
+                year = y;
+        }
 
         var queries = new List<string>();
         void add(string q)
@@ -121,8 +159,8 @@ public class TmdbIviController : BaseController
                 queries.Add(q.Trim());
         }
 
-        add(ru.Name);
-        add(ru.OriginalName);
+        add(title);
+        add(originalTitle);
 
         bool englishAdded = false;
         for (int i = 0; i < queries.Count; i++)

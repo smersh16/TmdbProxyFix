@@ -55,6 +55,13 @@ ONLINE_ANIME = "ailiberty anidub aniliberty anilibria animebesst animedia animeg
 SECRET_RE = re.compile(r"(api_key|account_email|uid|token|cub_id)=[^&]*")
 
 
+def force_ipv4():
+    """Python не умеет переключаться на IPv4 при нерабочем IPv6 (зависает на TLS), поэтому берём только A-записи."""
+    import socket
+    orig = socket.getaddrinfo
+    socket.getaddrinfo = lambda host, port, family=0, *a, **k: orig(host, port, socket.AF_INET, *a, **k)
+
+
 def log(*a):
     print(*a, flush=True)
 
@@ -141,6 +148,8 @@ class Fetcher:
                "fetched": datetime.datetime.now().isoformat(timespec="seconds"), "body": body}
         if meta:
             rec["meta"] = meta
+        if status in (0, 429, 500, 502, 503, 504):
+            return rec  # временная ошибка: на диск не пишем, чтобы повторный запуск перезапросил
         p = self.path(source, key)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8") as f:
@@ -502,8 +511,11 @@ def main():
     p.add_argument("--account", help='параметры аккаунта Lampac: "account_email=...&uid=..."')
     p.add_argument("--balancer-titles", default="control,5", help="control,N — контрольные + N первых из каждой группы")
     p.add_argument("--balancers", help="rus,anime (по умолчанию: модули OnlineRUS и OnlineAnime), all — все из lite/events, или имена через запятую")
+    p.add_argument("--ipv6", action="store_true", help="разрешить IPv6 (по умолчанию только IPv4)")
     p.add_argument("--refresh", action="store_true", help="перезапросить, даже если ответ уже на диске")
     a = p.parse_args()
+    if not a.ipv6:
+        force_ipv4()
     a.root = os.path.join(a.data, a.snapshot)
     os.makedirs(a.root, exist_ok=True)
 

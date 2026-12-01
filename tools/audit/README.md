@@ -1,0 +1,88 @@
+# tools/audit — проверка достоверности TMDB
+
+Сбор и анализ данных по программе `claude/tmdb-validation-program.md` (проект Lampac): сезоны, число серий, нумерация и русские названия TMDB в сравнении с независимыми источниками и с балансерами Lampac.
+
+Модуль Lampac эти файлы не использует, в сборку они не входят. Скрипты только читают данные. Нужен Python 3.9+ без сторонних пакетов.
+
+## Запуск
+
+```bash
+cd tools/audit
+# 1. Выборка, TMDB, cub, TVmaze, Kometa, Shikimori, ivi, AniLiberty, Jikan (по 50 тайтлов на группу)
+python3 -u collect.py --per-group 50
+
+# 2. Балансеры через свой Lampac (этап 3). Параметры аккаунта в файлы не записываются
+python3 -u collect.py --stages balancers --lampac http://127.0.0.1:9118 \
+    --account "account_email=ВАШ_EMAIL&uid=ВАШ_UID" --balancer-titles control,5
+
+# 3. Отчёт
+python3 analyze.py
+```
+
+Повторный запуск берёт ответы с диска. Флаг `--refresh` запрашивает их заново. Снимок называется по дате (`--snapshot`). Для этапа 6 (динамика) раз в неделю запускайте сбор с новой датой.
+
+## Группы
+
+| Код | Что | Отбор (TMDB discover) |
+|---|---|---|
+| A | западные сериалы | US/GB, без анимации, реалити, ток-шоу и новостей |
+| B | западные мультсериалы | US/GB/CA/FR, жанр 16 |
+| C | аниме | язык ja, жанр 16 |
+| D | дорамы | язык ko/zh, без анимации и реалити |
+| K | контрольные | 91768, 45790, 37807, 285899, 260823, 1399, 1396, 60572, The Chelsea Detective, Kusuriya no Hitorigoto |
+
+Половина группы берётся по популярности, половина по числу голосов.
+
+## Источники и лимиты
+
+| Источник | Для чего | Пауза между запросами |
+|---|---|---|
+| api.themoviedb.org | `tv/{id}` ru/en, `season/{n}` ru/en, включая сезон 0 | 0,05 с |
+| tmdb.cub.red | `tv/{id}`, чтобы сравнить `episode_count` с api (F4) | 0,3 с |
+| TVmaze | серии по imdb/tvdb id | 0,55 с |
+| Kometa Anime-IDs | tvdb_id → mal_id (id Shikimori) | один файл на снимок |
+| Shikimori GraphQL | поиск, записи по id, франшиза, `externalLinks` | 0,75 с, User-Agent `SmShi` |
+| ivi | страницы сезонов, только по ссылке из Shikimori | 1 с |
+| AniLiberty | поиск релизов, `episodes[].name` | 0,5 с |
+| Jikan (MAL) | серии записей tv/ona | 1,05 с |
+| animeApi | только `--stages animeapi`, лимит 30 запросов за 10 минут | 21 с |
+| Lampac | `externalids`, `lite/events`, ответы балансеров (`rjson=true`), до двух уровней (сезоны → серии) | 0,35 с |
+
+Ключ TMDB по умолчанию — общий `cub.api_key` из Lampac. Свой ключ задаётся через `--tmdb-key` или переменную `TMDB_KEY`. Значения `api_key`, `account_email`, `uid`, `token` и `cub_id` маскируются в сохранённых URL.
+
+## Данные
+
+```
+data/<снимок>/sample.json
+data/<снимок>/raw/<источник>/<ключ>.json   {url, status, fetched, body[, meta]}
+data/<снимок>/seasons.csv
+data/<снимок>/balancers.csv
+data/<снимок>/summary.md
+```
+
+Папка `data/` в git не попадает (`.gitignore`).
+
+### seasons.csv (строка на сезон TMDB)
+
+| Колонка | Значение |
+|---|---|
+| ec_api / ec_cub | `episode_count` из `tv/{id}` api и cub |
+| list_len, aired, future | длина списка `season/{n}`, сколько вышло на дату снимка, сколько ещё не вышло |
+| num_first, num_last, num_gaps | диапазон номеров серий и пропуски |
+| stubs_ru / stubs_en | заглушки «Эпизод N» / «Episode N» или пустые названия |
+| no_still | серии без кадра |
+| finale_inside | `episode_type=finale` не на последней серии |
+| lampa_split_at | индекс, где Lampa разрежет список (разрыв дат > 90 дней, F1); считается для всех сезонов |
+| tvmaze_total / tvmaze_aired / tvmaze_found | регулярные серии TVmaze в этом сезоне (не для аниме) |
+| shiki_found, shiki_franchise_tv, shiki_franchise_eps | точные совпадения названия в Shikimori, записи tv/ona франшизы и сумма их серий |
+| ivi_count / ivi_names | число серий на ivi и настоящих названий |
+
+### balancers.csv (строка на тайтл × балансер × сезон)
+
+`status`: `season`, `episode`, `similar`, `html`, `not json`, `http NNN`. Для `episode`: число серий, min/max номер, пропуски, число голосов, активный голос, длина списка TMDB и вышедшие серии, `match_aired` (число совпало) и `match_numbers` (номера ровно 1..N).
+
+## Что не проверено
+
+- Запросы к Shikimori GraphQL с полями `franchise`, `related`, `episodesAired` и к AniLiberty не запускались из этой среды. Ответ с ошибкой сохраняется в `raw`, и его видно в отчёте.
+- По умолчанию опрашиваются только балансеры модулей `Modules/OnlineRUS` и `Modules/OnlineAnime` (список маршрутов `lite/<имя>` в начале `collect.py`), и только те, что ваш Lampac вернул в `lite/events`. `--balancers all` снимает фильтр.
+- Для аниме структура сравнивается с суммой серий франшизы Shikimori. Разбивку на сезоны по Kometa (`tvdb_season`, `tvdb_epoffset`) анализатор пока не использует.

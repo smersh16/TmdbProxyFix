@@ -277,6 +277,11 @@ def stage_kometa(F, a):
 _KIDX = {}
 
 
+def mal_ids(v):
+    """mal_id в Kometa — число или строка с несколькими id через запятую ('18397,25781')."""
+    return [int(x) for x in re.findall(r"\d+", str(v))]
+
+
 def kometa_by_tvdb(F):
     if F.root in _KIDX:
         return _KIDX[F.root]
@@ -315,7 +320,7 @@ def stage_shikimori(F, a, titles):
         # 1) по таблице Kometa (tvdb_id → mal_id = id Shikimori)
         tvdb = ((tv.get("external_ids") or {}).get("tvdb_id"))
         for row in kidx.get(tvdb, []):
-            ids.add(int(row["mal_id"]))
+            ids.update(mal_ids(row["mal_id"]))
         # 2) поиск по названиям, как в модуле Lampac.Shikimori
         for q in (tv.get("name"), tv.get("original_name"), en.get("name")):
             if not q:
@@ -344,7 +349,7 @@ def shiki_entries(F, tid):
     out = {}
     keys = [f"search_{q}" for q in ((tv or {}).get("name"), (tv or {}).get("original_name"), en.get("name")) if q]
     tvdb = ((tv or {}).get("external_ids") or {}).get("tvdb_id")
-    keys += [f"id_{int(r['mal_id'])}" for r in kometa_by_tvdb(F).get(tvdb, [])]
+    keys += [f"id_{i}" for r in kometa_by_tvdb(F).get(tvdb, []) for i in mal_ids(r["mal_id"])]
     for k in keys:
         b = body(F.cached("shikimori", k))
         for x in (((b or {}).get("data") or {}).get("animes") or []) if isinstance(b, dict) else []:

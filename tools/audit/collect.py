@@ -55,11 +55,19 @@ ONLINE_ANIME = "ailiberty anidub aniliberty anilibria animebesst animedia animeg
 SECRET_RE = re.compile(r"(api_key|account_email|uid|token|cub_id)=[^&]*")
 
 
-def force_ipv4():
-    """Python не умеет переключаться на IPv4 при нерабочем IPv6 (зависает на TLS), поэтому берём только A-записи."""
+FAMILY = {}  # хост -> socket.AF_INET / AF_INET6 / 0 (любой); переключается после сбоя соединения
+
+
+def install_family_switch():
+    """Python не пробует второй протокол при зависшем TLS (curl пробует). Помним семейство адресов по хосту."""
     import socket
     orig = socket.getaddrinfo
-    socket.getaddrinfo = lambda host, port, family=0, *a, **k: orig(host, port, socket.AF_INET, *a, **k)
+    socket.getaddrinfo = lambda host, port, family=0, *a, **k: orig(host, port, FAMILY.get(host, family), *a, **k)
+
+
+def next_family(host):
+    import socket
+    FAMILY[host] = {0: socket.AF_INET6, socket.AF_INET6: socket.AF_INET, socket.AF_INET: 0}[FAMILY.get(host, 0)]
 
 
 def log(*a):
@@ -92,7 +100,7 @@ class Fetcher:
             time.sleep(wait)
         self.last[host] = time.time()
 
-    def get(self, source, key, url, data=None, headers=None, text=False, timeout=20, meta=None):
+    def get(self, source, key, url, data=None, headers=None, text=False, timeout=12, meta=None):
         """Возвращает {"status", "body"}; body — JSON или текст (text=True / не JSON)."""
         if not self.refresh:
             c = self.cached(source, key)
@@ -130,7 +138,8 @@ class Fetcher:
                 break
             except Exception as e:
                 status, raw = 0, f"ERROR: {e}"
-                if attempt < 2:
+                next_family(host)  # зависание на IPv4 (или IPv6) — пробуем другой протокол
+                if attempt < 3:
                     time.sleep(2)
                     continue
                 break
@@ -511,11 +520,9 @@ def main():
     p.add_argument("--account", help='параметры аккаунта Lampac: "account_email=...&uid=..."')
     p.add_argument("--balancer-titles", default="control,5", help="control,N — контрольные + N первых из каждой группы")
     p.add_argument("--balancers", help="rus,anime (по умолчанию: модули OnlineRUS и OnlineAnime), all — все из lite/events, или имена через запятую")
-    p.add_argument("--ipv6", action="store_true", help="разрешить IPv6 (по умолчанию только IPv4)")
     p.add_argument("--refresh", action="store_true", help="перезапросить, даже если ответ уже на диске")
     a = p.parse_args()
-    if not a.ipv6:
-        force_ipv4()
+    install_family_switch()
     a.root = os.path.join(a.data, a.snapshot)
     os.makedirs(a.root, exist_ok=True)
 

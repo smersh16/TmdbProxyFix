@@ -170,6 +170,9 @@ def main():
         tvm = tvmaze_counts(root, tv, today)
         anime = is_anime(tv)
         shiki_found, shiki_fr = shiki_for(root, tv, en) if anime else ({}, {})
+        real = [x["season_number"] for x in tv.get("seasons") or [] if x["season_number"] > 0]
+        last_season = max(real) if real else 0
+        returning = tv.get("status") in ("Returning Series", "In Production", "Planned", "Pilot")
         for s in tv.get("seasons") or []:
             n = s["season_number"]
             ru = load(root, "tmdb_season", f"{tid}_{n}_ru") or {}
@@ -177,6 +180,10 @@ def main():
             eps = ru.get("episodes") or []
             en_names = {e.get("episode_number"): e.get("name") for e in enp.get("episodes") or []}
             aired = [e for e in eps if date(e.get("air_date")) and date(e["air_date"]) <= today]
+            last_aired = max((date(e["air_date"]) for e in aired), default=None)
+            recent = bool(last_aired and (today - last_aired).days <= 120)
+            # «выходит»: есть невышедшие серии, либо сериал продолжается, это последний сезон и серии выходили недавно
+            ongoing = int(len(eps) > len(aired) or (returning and n > 0 and n == last_season and recent))
             fin = [i for i, e in enumerate(eps) if e.get("episode_type") == "finale"]
             split = lampa_split(eps)
             stubs_ru = sum(1 for e in eps if not (e.get("name") or "").strip() or STUB_RU.match(e.get("name") or ""))
@@ -186,6 +193,7 @@ def main():
             iv = ivi_season(root, tid, n) if anime and n > 0 else None
             rows.append({
                 "group": g, "tmdb_id": tid, "name": tv.get("name"), "anime": int(anime), "season": n,
+                "show_status": tv.get("status") or "", "ongoing": ongoing,
                 "ec_api": s.get("episode_count"), "ec_cub": cub_ec.get(n, ""),
                 "list_len": len(eps), "aired": len(aired), "future": len(eps) - len(aired),
                 "num_first": min(nums) if nums else "", "num_last": max(nums) if nums else "",
@@ -209,6 +217,7 @@ def main():
 
     # ---------------- балансеры
     tmdb_len = {(r["tmdb_id"], r["season"]): (r["list_len"], r["aired"]) for r in rows}
+    ongoing_of = {(r["tmdb_id"], r["season"]): r["ongoing"] for r in rows}
     brow = []
     for rec in records(root, "lampac_balancer"):
         meta = rec.get("meta") or {}
@@ -230,8 +239,19 @@ def main():
             active = next((v.get("name") for v in voices if v.get("active")), "")
             for s, es in sorted(by_s.items()):
                 tl = tmdb_len.get((meta.get("tmdb_id"), s), ("", ""))
-                es_set = sorted(set(es))
-                brow.append(dict(base, status="episode", s=s, count=len(es_set),
+                zeros = sum(1 for x in es if not x)        # серии без распознанного номера
+                es_set = sorted({x for x in es if x})
+                k = len(es_set)
+                contiguous = k > 0 and es_set == list(range(1, k + 1))
+                og = ongoing_of.get((meta.get("tmdb_id"), s))
+                if tl[1] == "" or og is None:
+                    rule, compat = "", ""
+                elif og:       # выходит: номера 1..k подряд и k не больше вышедших (+1 на часовой пояс)
+                    rule, compat = "prefix", int(contiguous and k <= tl[1] + 1)
+                else:          # завершён: ровно 1..N, N = вышло в TMDB
+                    rule, compat = "equal", int(contiguous and k == tl[1])
+                brow.append(dict(base, status="episode", s=s, count=len(es_set), e_zero=zeros,
+                                 ongoing="" if og is None else og, rule=rule, compat=compat,
                                  e_min=es_set[0] if es_set else "", e_max=es_set[-1] if es_set else "",
                                  e_gaps=(es_set[-1] - es_set[0] + 1 - len(es_set)) if es_set else "",
                                  voices=len(voices), active_voice=active,
@@ -241,7 +261,8 @@ def main():
         else:
             brow.append(dict(base, status=t))
     bcols = ["tmdb_id", "balancer", "req_season", "status", "seasons", "season_ids", "s", "count", "e_min", "e_max",
-             "e_gaps", "voices", "active_voice", "tmdb_list", "tmdb_aired", "match_aired", "match_numbers"]
+             "e_gaps", "e_zero", "voices", "active_voice", "tmdb_list", "tmdb_aired", "match_aired", "match_numbers",
+             "ongoing", "rule", "compat"]
     with open(os.path.join(root, "balancers.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, bcols, extrasaction="ignore"); w.writeheader(); w.writerows(brow)
 
@@ -283,6 +304,40 @@ def main():
         bad = [r for r in brow if r["balancer"] == name and r.get("status") not in ("episode", "season")]
         out.append(f"| {name} | {len(e)} | {pct(sum(r['match_aired'] for r in e), len(e))} | "
                    f"{pct(sum(r['match_numbers'] for r in e), len(e))} | {len(bad)} |")
+
+    # правило подстановки: завершён — ровно 1..N; выходит — 1..k подряд, k ≤ вышло+1
+    MAIN = {"aladin", "gencit", "hdvb", "mirage", "veoveo", "vibix", "flixcdn", "cdnvideohub"}  # phantom/spectre = копия mirage (гипотеза)
+    grp = {(r["tmdb_id"], r["season"]): (r["group"], r["name"]) for r in rows}
+    cnt = defaultdict(dict); okm = defaultdict(dict)
+    for r in ep:
+        if r["compat"] != "" and r["balancer"] in MAIN:
+            cnt[(r["tmdb_id"], r["s"])][r["balancer"]] = r["count"]
+            okm[(r["tmdb_id"], r["s"])][r["balancer"]] = r["compat"]
+    out += ["", "## Правило подстановки TMDB (завершён: ровно 1..N; выходит: 1..k подряд, k ≤ вышло+1)", "",
+            "Основные балансеры: " + ", ".join(sorted(MAIN)) + ". Класс сезона — по большинству балансеров с ответом (нужно ≥3).", "",
+            "### По балансерам (строгое равенство числу вышедших серий → правило)", "",
+            "| Балансер | строго | завершённые: правило | выходящие: правило |", "|---|---|---|---|"]
+    for name in sorted({r["balancer"] for r in ep}):
+        e = [r for r in ep if r["balancer"] == name and r["compat"] != ""]
+        fin_ = [r for r in e if r["rule"] == "equal"]; og_ = [r for r in e if r["rule"] == "prefix"]
+        out.append(f"| {name} | {pct(sum(r['match_aired'] for r in e), len(e))} | "
+                   f"{pct(sum(r['compat'] for r in fin_), len(fin_))} | {pct(sum(r['compat'] for r in og_), len(og_))} |")
+    classes = defaultdict(lambda: defaultdict(int)); contested = []
+    for key, d in okm.items():
+        g, nm = grp.get(key, ("?", ""))
+        og = ongoing_of.get(key)
+        n, ok = len(d), sum(d.values())
+        c = "мало балансеров (<3)" if n < 3 else "все совместимы" if ok == n else "большинство совместимо" if ok * 2 > n else "спорный"
+        classes[(g, "выходит" if og else "завершён")][c] += 1
+        if c == "спорный":
+            contested.append((g, key[0], nm, key[1], "выходит" if og else "завершён", dict(sorted(cnt[key].items())), tmdb_len.get(key, ("", ""))[1]))
+    out += ["", "### Классы сезонов", "", "| Группа | Сезон | всего | все совместимы | большинство | спорный | мало балансеров |", "|---|---|---|---|---|---|---|"]
+    for (g, st), d in sorted(classes.items()):
+        tot = sum(d.values())
+        out.append(f"| {g} | {st} | {tot} | {d['все совместимы']} | {d['большинство совместимо']} | {d['спорный']} | {d['мало балансеров (<3)']} |")
+    out += ["", "### Спорные сезоны (большинство балансеров несовместимо с TMDB)", ""]
+    for g, t, nm, sn, st, counts, aired in sorted(contested)[:120]:
+        out.append(f"- {g} {t} {nm} S{sn} ({st}): TMDB вышло {aired}; балансеры {counts}")
 
     out += ["", "## Расхождения для ручного разбора", ""]
     for r in rows:

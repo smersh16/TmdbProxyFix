@@ -79,6 +79,9 @@ class Fetcher:
         self.root, self.refresh, self.local_hosts = root, refresh, set(local_hosts)
         self.last = {}
         self.stats = {}
+        self.budget = 250          # уникальных запросов к Lampac за календарный час (лимит аккаунта maxrequest_hour = 400)
+        self.hour = None
+        self.used = 0
 
     def path(self, source, key):
         safe = re.sub(r"[^\w.-]+", "_", str(key))[:150]
@@ -99,6 +102,28 @@ class Fetcher:
         if wait > 0:
             time.sleep(wait)
         self.last[host] = time.time()
+
+    def _sleep_to_next_hour(self, why):
+        now = datetime.datetime.now()
+        nxt = (now.replace(minute=0, second=0, microsecond=0) + datetime.timedelta(hours=1, seconds=10))
+        sec = (nxt - now).total_seconds()
+        log(f"Lampac: {why}; ждём до {nxt:%H:%M:%S} ({int(sec // 60)} мин)")
+        time.sleep(sec)
+        self.hour, self.used = None, 0
+
+    def _lampac_budget(self):
+        now = datetime.datetime.now()
+        key = (now.date(), now.hour)
+        if key != self.hour:
+            self.hour, self.used = key, 0
+        if self.used >= self.budget:
+            self._sleep_to_next_hour(f"исчерпан бюджет {self.budget} запросов/час")
+            self.hour, self.used = (datetime.datetime.now().date(), datetime.datetime.now().hour), 0
+        self.used += 1
+
+    @staticmethod
+    def _is_accsdb_lock(raw):
+        return isinstance(raw, str) and '"accsdb"' in raw[:200] and "Превышено допустимое" in raw[:600]
 
     def get(self, source, key, url, data=None, headers=None, text=False, timeout=12, meta=None):
         """Возвращает {"status", "body"}; body — JSON или текст (text=True / не JSON)."""
@@ -122,13 +147,21 @@ class Fetcher:
             h["Content-Type"] = "application/json"
 
         status, body = None, None
+        is_local = host in self.local_hosts
+        lock_retries = 0
         for attempt in range(4):
+            if is_local:
+                self._lampac_budget()
             self._wait(host)
             try:
                 req = urllib.request.Request(url, data=payload, headers=h)
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     status = r.status
                     raw = r.read().decode("utf-8", "replace")
+                if is_local and self._is_accsdb_lock(raw) and lock_retries < 3:
+                    lock_retries += 1
+                    self._sleep_to_next_hour("Lampac отказал по лимиту аккаунта (accsdb)")
+                    continue
                 break
             except urllib.error.HTTPError as e:
                 status = e.code
@@ -528,6 +561,8 @@ def main():
     p.add_argument("--account", help='параметры аккаунта Lampac: "account_email=...&uid=..."')
     p.add_argument("--balancer-titles", default="control,5", help="control,N — контрольные + N первых из каждой группы")
     p.add_argument("--balancers", help="rus,anime (по умолчанию: модули OnlineRUS и OnlineAnime), all — все из lite/events, или имена через запятую")
+    p.add_argument("--lampac-budget", type=int, default=250,
+                   help="макс. уникальных запросов к Lampac за календарный час (лимит аккаунта maxrequest_hour=400; запросы самой Lampa тоже считаются)")
     p.add_argument("--refresh", action="store_true", help="перезапросить, даже если ответ уже на диске")
     a = p.parse_args()
     install_family_switch()
@@ -536,6 +571,7 @@ def main():
 
     local = [urllib.parse.urlsplit(a.lampac).hostname] if a.lampac else []
     F = Fetcher(a.root, a.refresh, local)
+    F.budget = a.lampac_budget
     stages = [s.strip() for s in a.stages.split(",") if s.strip()]
 
     sample = stage_sample(F, a, a.tmdb_key) if "sample" in stages else load_sample(a)

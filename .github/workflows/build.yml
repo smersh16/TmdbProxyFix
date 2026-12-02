@@ -1,0 +1,51 @@
+name: build
+
+# Проверка перед выкладкой: синтаксис plugin.js и сборка C# против актуального дерева lampac-nextgen.
+# Если всё прошло на main, ветка stable переводится на проверенный коммит. Сервер может брать модуль из stable.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: module
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Синтаксис plugin.js и manifest.json
+        working-directory: module/TmdbProxyFix
+        run: |
+          node --check plugin.js
+          node -e "JSON.parse(require('fs').readFileSync('manifest.json','utf8'))"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: lampac-nextgen/lampac
+          path: lampac
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # TmdbProxy.csproj ссылается на ..\..\..\Shared, поэтому модуль кладётся на два уровня ниже Modules.
+      - name: Сборка модуля против дерева lampac
+        run: |
+          mkdir -p lampac/Modules/Proxy
+          cp -r module/TmdbProxyFix lampac/Modules/Proxy/TmdbProxyFix
+          dotnet build lampac/Modules/Proxy/TmdbProxyFix/TmdbProxy.csproj -c Release
+
+      - name: Перевести stable на проверенный коммит
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: module
+        run: git push origin "${GITHUB_SHA}:refs/heads/stable" --force

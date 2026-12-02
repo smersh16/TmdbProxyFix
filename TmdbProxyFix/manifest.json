@@ -3,6 +3,7 @@
   "dynamic": true,
   "tree": [
     "Controller.cs",
+    "IviController.cs",
     "Model.cs",
     "ModInit.cs",
     "ModuleConf.cs"

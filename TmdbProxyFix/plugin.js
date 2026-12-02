@@ -94,63 +94,120 @@
         });
       }
 
+      // Русские названия с ivi. Сервер сам проверяет по TMDB, что это аниме, и берёт ссылку на ivi у тайтла
+      // на Shikimori; без ссылки ivi не используется. Для не-аниме сервер сразу отвечает пусто.
+      // Подставляются только вместо заглушек и только если число серий на ivi совпадает с TMDB.
+      function iviNames(tmdbId, season, eps, done) {
+        var finished = false;
+        function finish() {
+          if (finished) return;
+          finished = true;
+          done();
+        }
+
+        var timer = setTimeout(finish, 10000);
+        var net = new Lampa.Reguest();
+        net.timeout(10000);
+        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season;
+
+        net.silent(account(url), function (r) {
+          clearTimeout(timer);
+          try {
+            if (r && r.names && r.count == eps.length) {
+              eps.forEach(function (e) {
+                var n = r.names[e.episode_number];
+                if (n && isStub(e.name)) e.name = n;
+              });
+            }
+          } catch (err) { }
+          finish();
+        }, function () {
+          clearTimeout(timer);
+          finish();
+        });
+      }
+
       src.get = function (method, params, oncomplete, onerror) {
         var m = typeof method == 'string' && method.match(/^tv\/(\d+)\/season\/(\d+)$/);
         if (!m || (params && params.langs)) return origGet.apply(this, arguments);
 
         var self = this, season = parseInt(m[2]);
+        // oncomplete вызывается ровно один раз (запрос ivi идёт с таймером).
+        var completed = false, complete = oncomplete;
+        oncomplete = function (j) {
+          if (completed) return;
+          completed = true;
+          complete(j);
+        };
 
         origGet.call(self, method, params || {}, function (json) {
           try {
             unsplit(json, season);
 
             var eps = json && json.episodes;
-            // en нужен для заглушек и для проверки склейки частей (у вставленных частей нет кадра)
-            var need = eps && eps.filter(function (e) { return isStub(e.name) || !e.still_path; });
+            var langEn = (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0;
 
-            if (!need || !need.length || (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0) return oncomplete(json);
-
-            origGet.call(self, method, { langs: 'en-US' }, function (en) {
-              try {
-                unsplit(en, season);
-                var map = {};
-                (en.episodes || []).forEach(function (e) { map[e.episode_number] = e; });
-
-                var partRe = /^(.*\S)\s*\((\d+)\)\s*$/;
-
-                // Сезон, где каждая серия TMDB разбита на части «Title (1)», «Title (2)», а у частей 2+ нет кадра
-                // (пример: The Chelsea Detective, сезоны 3–4: 8 частей по 45 мин вместо 4 серий по 90).
-                // Склеиваем части в одну серию с нумерацией 1..N, как у балансеров.
-                var merged = mergeParts(eps, map, partRe);
-                if (merged) {
-                  json.episodes = merged;
-                  return oncomplete(json);
-                }
-
-                // Многосерийные истории: русское название есть только у одной части — «Смерть в эфире (2)».
-                var ruBase = {};
-                eps.forEach(function (e) {
-                  var x = map[e.episode_number];
-                  var p = x && x.name && x.name.match(partRe);
-                  if (p && !isStub(e.name) && !ruBase[p[1]]) ruBase[p[1]] = e.name.replace(/[\s.]+$/, '').replace(partRe, '$1');
-                });
-
-                eps.forEach(function (e) {
-                  var x = map[e.episode_number];
-                  if (!x) return;
-                  if (isStub(e.name) && x.name && !isStub(x.name)) {
-                    var p = x.name.match(partRe);
-                    e.name = p && ruBase[p[1]] ? ruBase[p[1]] + ' (' + p[2] + ')' : x.name;
-                  }
-                  if (!e.overview && x.overview) e.overview = x.overview;
-                });
-              } catch (err) { }
-              oncomplete(json);
-            }, function () {
-              oncomplete(json);
-            });
+            // Порядок источников названий: TMDB на языке интерфейса -> ivi -> TMDB en-US.
+            // Сезон 0 (спецвыпуски) на ivi не ищется.
+            if (season > 0 && eps && eps.length && !langEn && eps.some(function (e) { return isStub(e.name); }))
+              iviNames(m[1], season, eps, withEnglish);
+            else
+              withEnglish();
           } catch (err) {
             oncomplete(json);
+          }
+
+          function withEnglish() {
+            try {
+              // en нужен для заглушек и для проверки склейки частей. Склейка возможна, только если
+              // у частей 2+ нет кадра, то есть кадра нет минимум у половины серий; иначе en не запрашивается.
+              var stubs = eps ? eps.filter(function (e) { return isStub(e.name); }).length : 0;
+              var noStill = eps ? eps.filter(function (e) { return !e.still_path; }).length : 0;
+
+              if (!eps || !eps.length || langEn || (!stubs && noStill * 2 < eps.length)) return oncomplete(json);
+
+              origGet.call(self, method, { langs: 'en-US' }, function (en) {
+                try {
+                  unsplit(en, season);
+                  var map = {};
+                  (en.episodes || []).forEach(function (e) { map[e.episode_number] = e; });
+
+                  var partRe = /^(.*\S)\s*\((\d+)\)\s*$/;
+
+                  // Сезон, где каждая серия TMDB разбита на части «Title (1)», «Title (2)», а у частей 2+ нет кадра
+                  // (пример: The Chelsea Detective, сезоны 3–4: 8 частей по 45 мин вместо 4 серий по 90).
+                  // Склеиваем части в одну серию с нумерацией 1..N, как у балансеров.
+                  var merged = mergeParts(eps, map, partRe);
+                  if (merged) {
+                    json.episodes = merged;
+                    return oncomplete(json);
+                  }
+
+                  // Многосерийные истории: русское название есть только у одной части — «Смерть в эфире (2)».
+                  var ruBase = {};
+                  eps.forEach(function (e) {
+                    var x = map[e.episode_number];
+                    var p = x && x.name && x.name.match(partRe);
+                    if (p && !isStub(e.name) && !ruBase[p[1]]) ruBase[p[1]] = e.name.replace(/[\s.]+$/, '').replace(partRe, '$1');
+                  });
+
+                  eps.forEach(function (e) {
+                    var x = map[e.episode_number];
+                    if (!x) return;
+                    if (isStub(e.name) && x.name && !isStub(x.name)) {
+                      var p = x.name.match(partRe);
+                      e.name = p && ruBase[p[1]] ? ruBase[p[1]] + ' (' + p[2] + ')' : x.name;
+                    }
+                    if (!e.overview && x.overview) e.overview = x.overview;
+                  });
+                } catch (err) { }
+                oncomplete(json);
+              }, function () {
+                oncomplete(json);
+              });
+            } catch (err) {
+              oncomplete(json);
+            }
           }
         }, onerror);
       };

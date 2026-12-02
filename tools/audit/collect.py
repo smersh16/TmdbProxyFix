@@ -107,6 +107,7 @@ class Fetcher:
             if c is not None:
                 return c
 
+        url = urllib.parse.quote(url, safe=":/?&=%+@,;~#$!*'()")  # не-ASCII в URL ломает urllib
         host = urllib.parse.urlsplit(url).hostname or ""
         h = {"Accept": "text/html,application/json" if text else "application/json",
              "User-Agent": "tmdb-audit (read-only research)"}
@@ -437,6 +438,8 @@ def stage_balancers(F, a, sample):
     if not a.lampac:
         sys.exit("для balancers нужен --lampac")
     base = a.lampac.rstrip("/")
+    if not (a.account or "").isascii() or "ВАШ" in (a.account or ""):
+        sys.exit('--account: подставьте свои значения вместо заглушек: "account_email=you@example.com&uid=abc123"')
     acc = dict(urllib.parse.parse_qsl(a.account or ""))
     titles = pick_balancer_titles(sample, a.balancer_titles)
     spec = (a.balancers or "rus,anime").lower()

@@ -11,6 +11,11 @@ public class ModuleConf : ModuleBaseConf
 
     public int cache_img { get; set; }
 
+    // Минуты. Для tv/{id} и tv/{id}/season/{n}: завершённые и выходящие сериалы.
+    public int cache_tv_finished { get; set; }
+
+    public int cache_tv_ongoing { get; set; }
+
     public bool responseContentLength { get; set; }
 
 

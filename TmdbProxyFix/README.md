@@ -23,6 +23,8 @@
 - **`httpversion`** = **2** (HTTP/2);
 - **`cache_api`** — TTL JSON API (минуты);
 - **`cache_img`** — TTL изображений;
+- **`cache_tv_finished`** — TTL `tv/{id}` и `tv/{id}/season/{n}` для завершённых сериалов (по умолчанию 10080 мин = 7 суток);
+- **`cache_tv_ongoing`** — то же для выходящих (по умолчанию 360 мин = 6 ч). Выходящий: у сериала есть `next_episode_to_air` или статус не Ended/Canceled; у сезона — у серии нет даты или последняя вышла менее 14 дней назад;
 - **`responseContentLength`**;
 - **`limit_map`** — WAF для **`^/tmdb/`**.
 

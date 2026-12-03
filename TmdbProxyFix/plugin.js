@@ -94,7 +94,7 @@
         });
       }
 
-      // Русские названия с ivi. Сервер сам проверяет по TMDB, что это аниме, и берёт ссылку на ivi у тайтла
+      // Русские названия с ivi, а если там нет подходящих — с AniLiberty. Сервер сам проверяет по TMDB, что это аниме, и берёт ссылку на ivi у тайтла
       // на Shikimori; без ссылки ivi не используется. Для не-аниме сервер сразу отвечает пусто.
       // Подставляются только вместо заглушек и только если число серий на ivi совпадает с TMDB.
       function iviNames(tmdbId, season, eps, done) {
@@ -108,7 +108,10 @@
         var timer = setTimeout(finish, 10000);
         var net = new Lampa.Reguest();
         net.timeout(10000);
-        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season;
+        // count и year нужны серверу для выбора релиза AniLiberty (число серий и год сезона).
+        var first = eps.map(function (e) { return e.air_date; }).filter(Boolean).sort()[0];
+        var year = first ? parseInt(first.slice(0, 4)) || 0 : 0;
+        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season + '&count=' + eps.length + '&year=' + year;
 
         net.silent(account(url), function (r) {
           clearTimeout(timer);
@@ -147,7 +150,7 @@
             var eps = json && json.episodes;
             var langEn = (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0;
 
-            // Порядок источников названий: TMDB на языке интерфейса -> ivi -> TMDB en-US.
+            // Порядок источников названий: TMDB на языке интерфейса -> ivi -> AniLiberty -> TMDB en-US.
             // Сезон 0 (спецвыпуски) на ivi не ищется.
             if (season > 0 && eps && eps.length && !langEn && eps.some(function (e) { return isStub(e.name); }))
               iviNames(m[1], season, eps, withEnglish);

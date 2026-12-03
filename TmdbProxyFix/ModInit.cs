@@ -37,6 +37,8 @@ public class ModInit : IModuleLoaded
             httpversion = 2,
             cache_api = 60 * 24, // 24h
             cache_img = 60 * 72, // 3d
+            cache_tv_finished = 60 * 24 * 7, // завершённые сериалы: 7 суток
+            cache_tv_ongoing = 60 * 6, // выходящие: 6 часов
             limit_map = new List<WafLimitRootMap>()
             {
                 new("^/tmdb/", new WafLimitMap { limit = 50, second = 1 })

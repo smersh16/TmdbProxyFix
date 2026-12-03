@@ -6,7 +6,7 @@
 (--refresh перезапрашивает). Программа: claude/tmdb-validation-program.md в проекте.
 
 Этапы (--stages, через запятую): sample, tmdb, tvmaze, kometa, shikimori, ivi,
-aniliberty, jikan, animeapi, balancers, tvdb. По умолчанию все, кроме animeapi, balancers и tvdb
+aniliberty, jikan, animeapi, balancers, tvdb, groups. По умолчанию все, кроме animeapi, balancers, tvdb и groups
 (tvdb — страницы сайта thetvdb.com только для спорных сезонов из disputed.csv; сначала analyze.py).
 
 Примеры:
@@ -439,6 +439,20 @@ def stage_aniliberty(F, a, titles):
         log(f"aniliberty {tid}: релизов {len(cand)}")
 
 
+# ---------------------------------------------------------------- groups (episode_groups TMDB)
+def stage_groups(F, a, key, titles):
+    """Группы серий TMDB: tv/{id}/episode_groups и содержимое каждой группы (tv/episode_group/{id})."""
+    n_groups = 0
+    for n, (g, tid) in enumerate(titles, 1):
+        lst = body(F.get("tmdb_groups", str(tid), f"{TMDB}/tv/{tid}/episode_groups?api_key={key}"))
+        res = (lst or {}).get("results") if isinstance(lst, dict) else None
+        for gr in res or []:
+            F.get("tmdb_group", gr["id"], f"{TMDB}/tv/episode_group/{gr['id']}?api_key={key}&language=ru")
+            n_groups += 1
+        if n % 25 == 0 or n == len(titles):
+            log(f"[{n}/{len(titles)}] groups: всего групп {n_groups}")
+
+
 # ---------------------------------------------------------------- tvdb (сайт, только спорные сезоны)
 TVDB_SITE = "https://www.thetvdb.com"
 _TR = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
@@ -642,6 +656,7 @@ def main():
     if "shikimori" in stages: stage_shikimori(F, a, titles)
     if "ivi" in stages: stage_ivi(F, a, titles)
     if "aniliberty" in stages: stage_aniliberty(F, a, titles)
+    if "groups" in stages: stage_groups(F, a, a.tmdb_key, titles)
     if "tvdb" in stages: stage_tvdb(F, a, titles)
     if "jikan" in stages: stage_jikan(F, a, titles)
     if "animeapi" in stages: stage_animeapi(F, a, titles)

@@ -89,3 +89,16 @@ data/<снимок>/summary.md
 - Запросы к Shikimori GraphQL с полями `franchise`, `related`, `episodesAired` и к AniLiberty не запускались из этой среды. Ответ с ошибкой сохраняется в `raw`, и его видно в отчёте.
 - По умолчанию опрашиваются только балансеры модулей `Modules/OnlineRUS` и `Modules/OnlineAnime` (список маршрутов `lite/<имя>` в начале `collect.py`), и только те, что ваш Lampac вернул в `lite/events`. `--balancers all` снимает фильтр.
 - Для аниме структура сравнивается с суммой серий франшизы Shikimori. Разбивку на сезоны по Kometa (`tvdb_season`, `tvdb_epoffset`) анализатор пока не использует.
+
+## Сверка спорных сезонов с TVDB (сайт, не API)
+
+Только для сезонов из `disputed.csv` (спорные по балансерам и расхождения TMDB/TVmaze), пауза 4 с, ответы кешируются.
+tvdb_id берётся из TMDB `external_ids`, адрес сериала — по редиректу `thetvdb.com/dereferrer/series/<id>` (не проверено), затем `/seasons/official/<N>`.
+
+```bash
+python3 analyze.py data/<снимок>            # пишет disputed.csv
+python3 -u collect.py --snapshot <снимок> --stages tvdb
+python3 tvdb_report.py data/<снимок>        # tvdb.csv: число серий и длительность TVDB против TMDB и балансеров
+```
+
+Если «серий 0» при status 200 — разметка страницы отличается от ожидаемой: пришлите файл из `data/<снимок>/raw/tvdb/`, поправлю `parse_tvdb_season`.

@@ -6,7 +6,8 @@
 (--refresh перезапрашивает). Программа: claude/tmdb-validation-program.md в проекте.
 
 Этапы (--stages, через запятую): sample, tmdb, tvmaze, kometa, shikimori, ivi,
-aniliberty, jikan, animeapi, balancers. По умолчанию все, кроме animeapi и balancers.
+aniliberty, jikan, animeapi, balancers, tvdb. По умолчанию все, кроме animeapi, balancers и tvdb
+(tvdb — страницы сайта thetvdb.com только для спорных сезонов из disputed.csv; сначала analyze.py).
 
 Примеры:
   python3 -u collect.py --per-group 50
@@ -33,6 +34,7 @@ PAUSE = {
     "api.jikan.moe": 1.05,         # 3/с и 60/мин
     "api.anilibria.app": 0.5,
     "www.ivi.ru": 1.0, "www.ivi.tv": 1.0, "ivi.ru": 1.0, "ivi.tv": 1.0,
+    "www.thetvdb.com": 4.0,       # сайт, не API: редкие запросы только по спорным сезонам
     "animeapi.my.id": 21.0,        # публичный сервер: 30 запросов / 10 мин
 }
 LOCAL_PAUSE = 0.35                 # Lampac: WAF около 10 запросов/с на IP
@@ -146,7 +148,7 @@ class Fetcher:
             payload = json.dumps(data).encode()
             h["Content-Type"] = "application/json"
 
-        status, body = None, None
+        status, body, final = None, None, None
         is_local = host in self.local_hosts
         lock_retries = 0
         for attempt in range(4):
@@ -157,6 +159,7 @@ class Fetcher:
                 req = urllib.request.Request(url, data=payload, headers=h)
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     status = r.status
+                    final = r.geturl()
                     raw = r.read().decode("utf-8", "replace")
                 if is_local and self._is_accsdb_lock(raw) and lock_retries < 3:
                     lock_retries += 1
@@ -189,6 +192,8 @@ class Fetcher:
         self.stats[source] = self.stats.get(source, 0) + 1
         rec = {"url": SECRET_RE.sub(r"\1=***", url), "status": status,
                "fetched": datetime.datetime.now().isoformat(timespec="seconds"), "body": body}
+        if final and final != url:
+            rec["final_url"] = final
         if meta:
             rec["meta"] = meta
         if status in (0, 429, 500, 502, 503, 504):
@@ -434,6 +439,58 @@ def stage_aniliberty(F, a, titles):
         log(f"aniliberty {tid}: релизов {len(cand)}")
 
 
+# ---------------------------------------------------------------- tvdb (сайт, только спорные сезоны)
+TVDB_SITE = "https://www.thetvdb.com"
+_TR = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
+_TD = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.S | re.I)
+_TAG = re.compile(r"<[^>]+>")
+
+
+def parse_tvdb_season(html):
+    """Серии со страницы сезона TVDB: [{"code": "S04E01", "title", "date", "runtime"}].
+    Строка таблицы = серия, если в первой ячейке код SxxEyy. Тест на разметке сайта: см. README."""
+    eps = []
+    if not isinstance(html, str):
+        return eps
+    for row in _TR.findall(html):
+        cells = [re.sub(r"\s+", " ", _TAG.sub(" ", c.replace("<br>", "|"))).strip() for c in _TD.findall(row)]
+        if len(cells) < 3 or not re.fullmatch(r"S\d+E\d+", cells[0]):
+            continue
+        rt = next((c for c in reversed(cells[2:]) if re.fullmatch(r"\d+", c)), "")
+        eps.append({"code": cells[0], "title": cells[1], "date": cells[2].split("|")[0].strip(),
+                    "runtime": int(rt) if rt else None})
+    return eps
+
+
+def stage_tvdb(F, a, titles):
+    """Читает <снимок>/disputed.csv (его пишет analyze.py), открывает страницы сезонов TVDB.
+    tvdb_id берётся из TMDB external_ids; адрес сериала — по редиректу /dereferrer/series/<id>."""
+    import csv
+    path = os.path.join(F.root, "disputed.csv")
+    if not os.path.exists(path):
+        log("tvdb: нет disputed.csv — сначала python3 analyze.py")
+        return
+    want = {}
+    for r in csv.DictReader(open(path, encoding="utf-8")):
+        want.setdefault(int(r["tmdb_id"]), set()).add(int(r["season"]))
+    log(f"tvdb: тайтлов {len(want)}, сезонов {sum(len(v) for v in want.values())}")
+    for tid, seasons in sorted(want.items()):
+        tvdb = (((tmdb_tv(F, tid) or {}).get("external_ids")) or {}).get("tvdb_id")
+        if not tvdb:
+            log(f"tvdb {tid}: нет tvdb_id в TMDB")
+            continue
+        rec = F.get("tvdb", f"{tid}_series", f"{TVDB_SITE}/dereferrer/series/{tvdb}", text=True)
+        base = re.sub(r"[?#].*$", "", rec.get("final_url") or "").rstrip("/")
+        m = re.search(r"/series/([^/]+)$", base)
+        if not m:
+            log(f"tvdb {tid}: редирект не дал адрес сериала (status {rec['status']}, final {rec.get('final_url')})")
+            continue
+        for s in sorted(seasons):
+            r2 = F.get("tvdb", f"{tid}_s{s}", f"{base}/seasons/official/{s}", text=True)
+            n = len(parse_tvdb_season(r2["body"]))
+            log(f"tvdb {tid} S{s}: status {r2['status']}, серий {n}")
+
+
 # ---------------------------------------------------------------- jikan
 def stage_jikan(F, a, titles):
     for g, tid in titles:
@@ -585,6 +642,7 @@ def main():
     if "shikimori" in stages: stage_shikimori(F, a, titles)
     if "ivi" in stages: stage_ivi(F, a, titles)
     if "aniliberty" in stages: stage_aniliberty(F, a, titles)
+    if "tvdb" in stages: stage_tvdb(F, a, titles)
     if "jikan" in stages: stage_jikan(F, a, titles)
     if "animeapi" in stages: stage_animeapi(F, a, titles)
     if "balancers" in stages: stage_balancers(F, a, sample)

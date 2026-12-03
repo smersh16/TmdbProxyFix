@@ -352,6 +352,18 @@ def main():
         if why:
             out.append(f"- {r['group']} {r['tmdb_id']} {r['name']} S{r['season']}: " + "; ".join(why))
 
+    # disputed.csv — вход для этапа tvdb: спорные сезоны и расхождения TMDB / TVmaze
+    dis = {}
+    for g, t, nm, sn, st, counts, aired in contested:
+        dis[(t, sn)] = (g, nm, "спорный по балансерам")
+    for r in rows:
+        if r["season"] > 0 and r["tvmaze_aired"] != "" and r["tvmaze_aired"] != r["aired"]:
+            dis.setdefault((r["tmdb_id"], r["season"]), (r["group"], r["name"], "TVmaze ≠ TMDB"))
+    with open(os.path.join(root, "disputed.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f); w.writerow(["tmdb_id", "season", "group", "name", "reason"])
+        for (t, sn), (g, nm, why) in sorted(dis.items()):
+            w.writerow([t, sn, g, nm, why])
+
     with open(os.path.join(root, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
     print(f"seasons.csv: {len(rows)}, balancers.csv: {len(brow)}, summary.md → {root}")

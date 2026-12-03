@@ -162,6 +162,128 @@ public class TmdbIviController : BaseController
 
     ActionResult JsonText(string json) => ContentTo(json, "application/json; charset=utf-8");
 
+    #region Seasons (группы серий TMDB)
+    // Раскладка сезонов по группам серий TMDB для аниме, у которого курсы склеены в один сезон
+    // («Монолог фармацевта»: S1 из 60 серий = 24 + 24 + 12). Условия (все сразу):
+    //  - аниме (как для ivi), у сериала в TMDB ровно один обычный сезон (без S0);
+    //  - есть набор групп с именем «Seasons» и type 6; каждый такой набор делит сезон на ≥2 части
+    //    (группы целиком из серий этого сезона), сумма частей равна числу серий сезона, серии не повторяются;
+    //  - если наборов несколько, раскладки одинаковы.
+    // Ответ: {"parts": [[1..24], [25..48], [49..60]]} — номера серий TMDB по частям (часть = сезон 1, 2, 3) или {}.
+    static readonly Dictionary<long, (string Json, DateTime ExpiresAt)> seasonsCache = new();
+    bool seasonsFailed;
+
+    [HttpGet]
+    [Route("tmdbfix/seasons")]
+    async public Task<ActionResult> Seasons(long tmdb_id)
+    {
+        if (tmdb_id <= 0)
+            return JsonText("{}");
+
+        lock (seasonsCache)
+        {
+            if (seasonsCache.TryGetValue(tmdb_id, out var c) && c.ExpiresAt > DateTime.UtcNow)
+                return JsonText(c.Json);
+        }
+
+        string json = "{}";
+        TimeSpan lifetime = finishedLifetime;
+
+        try
+        {
+            var tv = await GetTmdbTv(tmdb_id, "ru");
+            if (tv == null)
+                lifetime = errorCacheLifetime;
+            else
+            {
+                lifetime = IsOngoing(tv) ? ongoingLifetime : finishedLifetime;
+                var parts = IsAnime(tv) ? await FindSeasonParts(tmdb_id, tv) : null;
+                if (parts != null)
+                    json = JsonSerializer.Serialize(new { parts });
+                else if (seasonsFailed)
+                    lifetime = errorCacheLifetime;
+            }
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException))
+        {
+            lifetime = errorCacheLifetime;
+        }
+
+        lock (seasonsCache)
+        {
+            if (seasonsCache.Count >= 1000)
+                seasonsCache.Clear();
+
+            seasonsCache[tmdb_id] = (json, DateTime.UtcNow.Add(lifetime));
+        }
+
+        return JsonText(json);
+    }
+
+    async Task<List<List<int>>> FindSeasonParts(long tmdbId, TmdbTvInfo tv)
+    {
+        var regular = tv.Seasons?.Where(x => x.SeasonNumber > 0).ToList();
+        if (regular == null || regular.Count != 1 || regular[0].EpisodeCount <= 0)
+            return null;
+
+        int season = regular[0].SeasonNumber, count = regular[0].EpisodeCount;
+
+        var list = await TmdbGet<TmdbGroupList>($"tv/{tmdbId}/episode_groups");
+        if (list == null)
+        {
+            seasonsFailed = true;
+            return null;
+        }
+
+        List<List<int>> result = null;
+        foreach (var set in (list.Results ?? new()).Where(x => x.Name == "Seasons" && x.Type == 6))
+        {
+            var detail = await TmdbGet<TmdbGroupDetail>($"tv/episode_group/{set.Id}");
+            if (detail == null)
+            {
+                seasonsFailed = true;
+                return null;
+            }
+
+            var parts = (detail.Groups ?? new())
+                .Where(g => g.Episodes != null && g.Episodes.Count > 0 && g.Episodes.All(e => e.SeasonNumber == season))
+                .OrderBy(g => g.Order)
+                .Select(g => g.Episodes.Select(e => e.EpisodeNumber).OrderBy(n => n).ToList())
+                .ToList();
+
+            bool ok = parts.Count >= 2 && parts.Sum(p => p.Count) == count && parts.SelectMany(p => p).Distinct().Count() == count;
+            if (!ok)
+                return null;
+
+            if (result == null)
+                result = parts;
+            else if (result.Count != parts.Count || !result.Zip(parts, (a, b) => a.SequenceEqual(b)).All(x => x))
+                return null;
+        }
+
+        return result;
+    }
+
+    static async Task<T> TmdbGet<T>(string path) where T : class
+    {
+        string apiKey = CoreInit.conf?.cub?.api_key;
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return null;
+
+        var proxyManager = ModInit.conf.proxyapi?.useproxy == true
+            ? new ProxyManager("tmdb_api", ModInit.conf.proxyapi)
+            : null;
+
+        var (obj, _) = await Http.BaseGetAsync<T>(
+            $"https://api.themoviedb.org/3/{path}?api_key={apiKey}",
+            timeoutSeconds: 10,
+            proxy: proxyManager?.Get(),
+            textJson: true);
+
+        return obj;
+    }
+    #endregion
+
     #region Shikimori
     // Тайтл на Shikimori ищется по названиям TMDB (ru, оригинальное, en) с точным совпадением
     // и годом ±1, как в модуле Lampac.Shikimori. Возвращает адрес страницы ivi без /seasonN
@@ -546,6 +668,42 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("original_language")] public string OriginalLanguage { get; set; }
         [JsonPropertyName("genres")] public List<TmdbNamed> Genres { get; set; }
         [JsonPropertyName("keywords")] public TmdbKeywords Keywords { get; set; }
+        [JsonPropertyName("seasons")] public List<TmdbSeasonInfo> Seasons { get; set; }
+    }
+
+    sealed class TmdbSeasonInfo
+    {
+        [JsonPropertyName("season_number")] public int SeasonNumber { get; set; }
+        [JsonPropertyName("episode_count")] public int EpisodeCount { get; set; }
+    }
+
+    sealed class TmdbGroupList
+    {
+        [JsonPropertyName("results")] public List<TmdbGroupSet> Results { get; set; }
+    }
+
+    sealed class TmdbGroupSet
+    {
+        [JsonPropertyName("id")] public string Id { get; set; }
+        [JsonPropertyName("name")] public string Name { get; set; }
+        [JsonPropertyName("type")] public int Type { get; set; }
+    }
+
+    sealed class TmdbGroupDetail
+    {
+        [JsonPropertyName("groups")] public List<TmdbGroup> Groups { get; set; }
+    }
+
+    sealed class TmdbGroup
+    {
+        [JsonPropertyName("order")] public int Order { get; set; }
+        [JsonPropertyName("episodes")] public List<TmdbGroupEpisode> Episodes { get; set; }
+    }
+
+    sealed class TmdbGroupEpisode
+    {
+        [JsonPropertyName("season_number")] public int SeasonNumber { get; set; }
+        [JsonPropertyName("episode_number")] public int EpisodeNumber { get; set; }
     }
 
     sealed class TmdbNamed

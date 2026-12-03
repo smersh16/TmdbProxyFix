@@ -36,7 +36,7 @@
       return Lampa.Storage.field('proxy_tmdb') ? '{localhost}/tmdb/api/3/' + account(url) : base;
     };
 
-    // --- TmdbProxyFix: полный список серий сезона 1 и английские названия вместо заглушек ---
+    // --- TmdbProxyFix: полный список серий сезона 1, раскладка по группам TMDB и названия вместо заглушек ---
     (function () {
       var src = Lampa.Api && Lampa.Api.sources && Lampa.Api.sources.tmdb;
       if (!src || typeof src.get !== 'function' || src.__tmdbfix) return;
@@ -130,6 +130,66 @@
         });
       }
 
+      // Раскладка сезонов по группам серий TMDB (аниме с курсами, склеенными в один сезон:
+      // S1 из 60 серий = 24 + 24 + 12). Сервер сам проверяет условия и отвечает {"parts": [[номера серий], ...]} или {}.
+      // Результат кешируется на время жизни страницы; сбой или таймаут не запоминаются.
+      var splitCache = {};
+
+      function splitInfo(tmdbId, done) {
+        var c = splitCache[tmdbId];
+        if (c && c.done) return done(c.parts);
+        if (c) return c.waiters.push(done);
+
+        c = splitCache[tmdbId] = { done: false, parts: null, waiters: [done] };
+        var finished = false, timer;
+
+        function fin(parts, keep) {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          c.done = true;
+          c.parts = parts;
+          if (!keep) delete splitCache[tmdbId];
+          var w = c.waiters;
+          c.waiters = [];
+          w.forEach(function (f) { f(parts); });
+        }
+
+        timer = setTimeout(function () { fin(null, false); }, 6000);
+        var net = new Lampa.Reguest();
+        net.timeout(6000);
+
+        net.silent(account('{localhost}/tmdbfix/seasons?tmdb_id=' + tmdbId), function (r) {
+          var parts = r && r.parts;
+          var ok = parts && parts.length >= 2 && parts.every(function (p) { return p && p.length; });
+          fin(ok ? parts : null, true);
+        }, function () {
+          fin(null, false);
+        });
+      }
+
+      // Оставляет в ответе сезона 1 серии одной части и нумерует их 1..k; сезон становится season.
+      function partize(json, part, season) {
+        if (!part || !json || !json.episodes) return json;
+
+        var byNum = {};
+        json.episodes.forEach(function (e) { byNum[e.episode_number] = e; });
+
+        json.episodes = part.map(function (num, i) {
+          var e = byNum[num];
+          if (!e) return null;
+          var r = {};
+          for (var k in e) r[k] = e[k];
+          r.episode_number = i + 1;
+          r.season_number = season;
+          return r;
+        }).filter(Boolean);
+
+        json.season_number = season;
+        delete json.episodes_original;
+        return json;
+      }
+
       src.get = function (method, params, oncomplete, onerror) {
         var m = typeof method == 'string' && method.match(/^tv\/(\d+)\/season\/(\d+)$/);
         if (!m || (params && params.langs)) return origGet.apply(this, arguments);
@@ -143,9 +203,20 @@
           complete(j);
         };
 
-        origGet.call(self, method, params || {}, function (json) {
+        if (season > 0) splitInfo(m[1], function (parts) {
+          run(parts && season <= parts.length ? parts[season - 1] : null);
+        });
+        else run(null);
+
+        function run(part) {
+        // Сезон части читается как сезон 1; номера и сезон переписываются в partize.
+        var realMethod = part ? 'tv/' + m[1] + '/season/1' : method;
+        var realSeason = part ? 1 : season;
+
+        origGet.call(self, realMethod, params || {}, function (json) {
           try {
-            unsplit(json, season);
+            unsplit(json, realSeason);
+            json = partize(json, part, season);
 
             var eps = json && json.episodes;
             var langEn = (Lampa.Storage.field('tmdb_lang') || '').indexOf('en') === 0;
@@ -169,9 +240,10 @@
 
               if (!eps || !eps.length || langEn || (!stubs && noStill * 2 < eps.length)) return oncomplete(json);
 
-              origGet.call(self, method, { langs: 'en-US' }, function (en) {
+              origGet.call(self, realMethod, { langs: 'en-US' }, function (en) {
                 try {
-                  unsplit(en, season);
+                  unsplit(en, realSeason);
+                  en = partize(en, part, season);
                   var map = {};
                   (en.episodes || []).forEach(function (e) { map[e.episode_number] = e; });
 
@@ -213,6 +285,7 @@
             }
           }
         }, onerror);
+        }
       };
 
       src.__tmdbfix = true;

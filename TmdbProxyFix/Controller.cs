@@ -112,8 +112,12 @@ public class TmdbProxyController : BaseController
 
         ReadOnlySpan<char> path = RequestPath(HttpContext.Request.Path.Value, "/tmdb/api/");
 
+        // Для tv/{id} и tv/{id}/season/{n} тело копируется в буфер, чтобы определить, выходит сериал или завершён.
+        string apiPath = path.ToString();
+        MemoryStream tvBuf = TvCache.IsTvPath(apiPath) ? new MemoryStream() : null;
+
         var result = await Http.BaseGetReaderAsync(
-            e => CopyStream(BodyWriter, e.stream, e.ct),
+            e => CopyStream(BodyWriter, e.stream, e.ct, tvBuf),
             url: RequestUri(tmdbApiHost, path, HttpContext.Request.Query),
             timeoutSeconds: 15,
             httpversion: ModInit.conf.httpversion,
@@ -134,7 +138,17 @@ public class TmdbProxyController : BaseController
                 proxyManager?.Success();
 
                 if (ModInit.conf.cache_api > 0)
-                    HttpContext.Features.Set(new StatiCacheEntry(DateTimeOffset.Now.AddMinutes(ModInit.conf.cache_api)));
+                {
+                    int minutes = ModInit.conf.cache_api;
+                    if (tvBuf != null)
+                    {
+                        bool ongoing = TvCache.IsOngoing(apiPath, tvBuf.GetBuffer().AsSpan(0, (int)tvBuf.Length));
+                        minutes = ongoing ? ModInit.conf.cache_tv_ongoing : ModInit.conf.cache_tv_finished;
+                    }
+
+                    if (minutes > 0)
+                        HttpContext.Features.Set(new StatiCacheEntry(DateTimeOffset.Now.AddMinutes(minutes)));
+                }
             }
         }
         else
@@ -257,13 +271,17 @@ public class TmdbProxyController : BaseController
         return uri.ToString();
     }
 
-    async static Task CopyStream(IBufferWriter<byte> bodyWriter, Stream stream, CancellationToken ct)
+    async static Task CopyStream(IBufferWriter<byte> bodyWriter, Stream stream, CancellationToken ct, MemoryStream copy = null)
     {
         using (var byteBuf = new BufferPool())
         {
             int bytesRead;
             while ((bytesRead = await stream.ReadAsync(byteBuf.Memory, ct)) > 0)
+            {
                 bodyWriter.Write(byteBuf.Span.Slice(0, bytesRead));
+                if (copy != null && copy.Length < 4 * 1024 * 1024)
+                    copy.Write(byteBuf.Span.Slice(0, bytesRead));
+            }
         }
     }
     #endregion

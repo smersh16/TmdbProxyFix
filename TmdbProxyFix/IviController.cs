@@ -541,8 +541,9 @@ public class TmdbIviController : BaseController
                     ids.Add(n);
         }
 
-        IviResult found = null;
-        int matches = 0;
+        // Кандидаты: год релиза (0 — неизвестен) и названия. Год сезона TMDB сначала сравнивается точно,
+        // допуск ±1 нужен только если точного совпадения нет (иначе релиз S1 с тем же числом серий подходит и для S2).
+        var candidates = new List<(int Year, IviResult Result)>();
 
         foreach (int id in ids)
         {
@@ -557,7 +558,8 @@ public class TmdbIviController : BaseController
             if (shiki == null || !shikiIds.Contains(shiki))
                 continue;
 
-            if (year > 0 && root.TryGetProperty("year", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetInt32(out int ry) && Math.Abs(ry - year) > 1)
+            int ry = root.TryGetProperty("year", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetInt32(out int yv) ? yv : 0;
+            if (year > 0 && ry > 0 && Math.Abs(ry - year) > 1)
                 continue;
 
             if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array || eps.GetArrayLength() != count)
@@ -580,11 +582,14 @@ public class TmdbIviController : BaseController
             if (ordinals.Count != count || names.Count * 5 < count * 4)
                 continue;
 
-            matches++;
-            found = new IviResult { count = count, names = names };
+            candidates.Add((ry, new IviResult { count = count, names = names }));
         }
 
-        return matches == 1 ? found : null;
+        var pool = year > 0 && candidates.Any(c => c.Year == year)
+            ? candidates.Where(c => c.Year == year).ToList()
+            : candidates;
+
+        return pool.Count == 1 ? pool[0].Result : null;
     }
 
     async Task<JsonDocument> AniLibertyGet(string url)

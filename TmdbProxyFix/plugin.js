@@ -105,9 +105,9 @@
           done();
         }
 
-        var timer = setTimeout(finish, 10000);
+        var timer = setTimeout(finish, 20000);
         var net = new Lampa.Reguest();
-        net.timeout(10000);
+        net.timeout(20000);
         // count и year нужны серверу для выбора релиза AniLiberty (число серий и год сезона).
         var first = eps.map(function (e) { return e.air_date; }).filter(Boolean).sort()[0];
         var year = first ? parseInt(first.slice(0, 4)) || 0 : 0;

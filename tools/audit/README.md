@@ -121,3 +121,18 @@ python3 groups_rule.py data/<снимок>      # без запросов; пи�
 ```
 
 Сезон TMDB попадает под правило, если набор групп «Seasons» делит его на ≥2 части (группы целиком из серий этого сезона), а сумма частей равна числу серий сезона. Класс сравнивает первую часть с эталоном (мода балансеров ≥3 или TVDB): «эталон = TMDB» — ложное срабатывание.
+
+## kinoapi.lampac.dev (сверка спорных сезонов)
+
+Ключ API выдаётся в кабинете сервиса; в репозиторий и в чат его не кладём, только переменная окружения. Лимит сервиса 8 запросов/с на IP (в сборщике пауза 0,2 с).
+Запрашиваются карточка, список сезонов и серии спорных сезонов по TMDB id (`/titles/by/tmdb/{id}?type=tv`, `/tv/by/tmdb/{id}/seasons`, `/tv/by/tmdb/{id}/seasons/{n}/episodes`, `lang=ru`).
+
+```bash
+export KINOAPI_KEY=...                                     # в этой же сессии терминала
+python3 -u collect.py --snapshot <снимок> --stages kinoapi # после analyze.py (нужен disputed.csv)
+python3 kinoapi_report.py data/<снимок> --probe            # структура ответов (проверка разбора)
+python3 kinoapi_report.py data/<снимок>                    # kinoapi.csv: серии kinoapi против TMDB, TVDB и балансеров
+```
+
+Дополнительно: `/anime/mappings/by/tmdb/{id}?type=tv` (правила сопоставления сезонов TMDB с MAL/TVDB/AniDB/TheXEM) и `/anime/mappings/by/tmdb/{id}/episodes?season=N`.
+Названия полей сезонов и серий в документации не описаны, поэтому разбор сначала проверяется через `--probe`.

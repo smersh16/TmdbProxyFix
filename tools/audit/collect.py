@@ -6,7 +6,7 @@
 (--refresh перезапрашивает). Программа: claude/tmdb-validation-program.md в проекте.
 
 Этапы (--stages, через запятую): sample, tmdb, tvmaze, kometa, shikimori, ivi,
-aniliberty, jikan, animeapi, balancers, tvdb, groups. По умолчанию все, кроме animeapi, balancers, tvdb и groups
+aniliberty, jikan, animeapi, balancers, tvdb, groups, kinoapi. По умолчанию все, кроме animeapi, balancers, tvdb, groups и kinoapi
 (tvdb — страницы сайта thetvdb.com только для спорных сезонов из disputed.csv; сначала analyze.py).
 
 Примеры:
@@ -34,6 +34,7 @@ PAUSE = {
     "api.jikan.moe": 1.05,         # 3/с и 60/мин
     "api.anilibria.app": 0.5,
     "www.ivi.ru": 1.0, "www.ivi.tv": 1.0, "ivi.ru": 1.0, "ivi.tv": 1.0,
+    "kinoapi.lampac.dev": 0.2,    # лимит сервиса 8 запросов/с на IP
     "www.thetvdb.com": 4.0,       # сайт, не API: редкие запросы только по спорным сезонам
     "animeapi.my.id": 21.0,        # публичный сервер: 30 запросов / 10 мин
 }
@@ -453,6 +454,54 @@ def stage_groups(F, a, key, titles):
             log(f"[{n}/{len(titles)}] groups: всего групп {n_groups}")
 
 
+# ---------------------------------------------------------------- kinoapi (kinoapi.lampac.dev, только спорные сезоны)
+KINOAPI = "https://kinoapi.lampac.dev/api/v1"
+
+
+def stage_kinoapi(F, a):
+    """Для сезонов из disputed.csv: карточка, список сезонов и серии сезонов по TMDB id.
+    Ключ берётся только из переменной окружения KINOAPI_KEY или --kinoapi-key и в кеш/репозиторий не попадает."""
+    import csv
+    key = a.kinoapi_key
+    if not key:
+        log("kinoapi: нет ключа (переменная KINOAPI_KEY)")
+        return
+    path = os.path.join(F.root, "disputed.csv")
+    if not os.path.exists(path):
+        log("kinoapi: нет disputed.csv — сначала python3 analyze.py")
+        return
+    want = {}
+    for r in csv.DictReader(open(path, encoding="utf-8")):
+        want.setdefault(int(r["tmdb_id"]), set()).add(int(r["season"]))
+    log(f"kinoapi: тайтлов {len(want)}, сезонов {sum(len(v) for v in want.values())}")
+    h = {"Authorization": f"Bearer {key}"}
+    n = 0
+    for tid, seasons in sorted(want.items()):
+        n += 1
+        rec = F.get("kinoapi", f"{tid}_card", f"{KINOAPI}/titles/by/tmdb/{tid}?type=tv&lang=ru", headers=h)
+        if rec["status"] in (401, 403):
+            log(f"kinoapi: отказ доступа ({rec['status']}), проверьте ключ")
+            return
+        F.get("kinoapi", f"{tid}_seasons", f"{KINOAPI}/tv/by/tmdb/{tid}/seasons?lang=ru", headers=h)
+        # Правила сопоставления сезонов TMDB с MAL/TVDB/AniDB/TheXEM (сдвиг нумерации) и серии с маппингом.
+        F.get("kinoapi", f"{tid}_map", f"{KINOAPI}/anime/mappings/by/tmdb/{tid}?type=tv", headers=h)
+        for sn in sorted(seasons):
+            F.get("kinoapi", f"{tid}_s{sn}", f"{KINOAPI}/tv/by/tmdb/{tid}/seasons/{sn}/episodes?lang=ru", headers=h)
+            F.get("kinoapi", f"{tid}_mapep{sn}", f"{KINOAPI}/anime/mappings/by/tmdb/{tid}/episodes?season={sn}", headers=h)
+        # Для аниме: серии по каждому MAL id тайтла (по документации номер сезона и сдвиг серий переводятся в структуру TMDB).
+        tvdb = (((tmdb_tv(F, tid) or {}).get("external_ids")) or {}).get("tvdb_id")
+        idx = kometa_by_tvdb(F)
+        mals = []
+        for e in (idx.get(tvdb) or idx.get(str(tvdb)) or []):
+            for m in mal_ids(e["mal_id"]):
+                if m not in mals:
+                    mals.append(m)
+        for m in mals[:8]:
+            F.get("kinoapi", f"{tid}_mal{m}", f"{KINOAPI}/tv/by/myanimelist/{m}/seasons/1/episodes?lang=ru", headers=h)
+        if n % 10 == 0 or n == len(want):
+            log(f"[{n}/{len(want)}] kinoapi")
+
+
 # ---------------------------------------------------------------- tvdb (сайт, только спорные сезоны)
 TVDB_SITE = "https://www.thetvdb.com"
 _TR = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
@@ -634,6 +683,7 @@ def main():
     p.add_argument("--balancers", help="rus,anime (по умолчанию: модули OnlineRUS и OnlineAnime), all — все из lite/events, или имена через запятую")
     p.add_argument("--lampac-budget", type=int, default=250,
                    help="макс. уникальных запросов к Lampac за календарный час (лимит аккаунта maxrequest_hour=400; запросы самой Lampa тоже считаются)")
+    p.add_argument("--kinoapi-key", default=os.environ.get("KINOAPI_KEY"), help="ключ kinoapi.lampac.dev (лучше через KINOAPI_KEY)")
     p.add_argument("--refresh", action="store_true", help="перезапросить, даже если ответ уже на диске")
     a = p.parse_args()
     install_family_switch()
@@ -657,6 +707,7 @@ def main():
     if "ivi" in stages: stage_ivi(F, a, titles)
     if "aniliberty" in stages: stage_aniliberty(F, a, titles)
     if "groups" in stages: stage_groups(F, a, a.tmdb_key, titles)
+    if "kinoapi" in stages: stage_kinoapi(F, a)
     if "tvdb" in stages: stage_tvdb(F, a, titles)
     if "jikan" in stages: stage_jikan(F, a, titles)
     if "animeapi" in stages: stage_animeapi(F, a, titles)

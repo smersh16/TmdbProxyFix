@@ -222,10 +222,9 @@ def stage_report(F, a):
                 if isinstance(x, dict):
                     cand[x["id"]] = x
         rels = []
-        for rid in list(cand)[:a.max_releases]:
-            rel = body(F.cached("aniliberty_release", str(rid)))
-            if isinstance(rel, dict):
-                rels.append((rid, rel))
+        for rid in list(cand):
+            rel = body(F.cached("aniliberty_release", str(rid))) if a.max_releases else None
+            rels.append((rid, rel if isinstance(rel, dict) else cand[rid]))  # поиск отдаёт те же name/year/mal
         en_hit = alt_hit = None
         alt_only = False
         true_hit = None
@@ -293,7 +292,7 @@ def main():
     p.add_argument("--min-votes", type=int, default=30, help="vote_count.gte для выборки")
     p.add_argument("--queries", type=int, default=3, help="сколько названий TMDB отправлять в поиск AniLiberty на тайтл")
     p.add_argument("--per-query", type=int, default=5, help="сколько результатов поиска брать на запрос")
-    p.add_argument("--max-releases", type=int, default=6, help="сколько релизов читать на тайтл")
+    p.add_argument("--max-releases", type=int, default=0, help="сколько полных релизов читать на тайтл (0 — не читать: name, year, mal уже есть в результатах поиска)")
     p.add_argument("--probe-query", default="Sousou no Frieren")
     p.add_argument("--no-kometa", dest="kometa", action="store_false", help="не скачивать таблицу Kometa (без эталона)")
     p.add_argument("--refresh", action="store_true")

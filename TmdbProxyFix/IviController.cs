@@ -530,16 +530,60 @@ public class TmdbIviController : BaseController
             return null;
 
         var ids = new List<int>();
+        var franchiseIds = new List<int>();
+        int franchiseCalls = 0;
+
         foreach (string q in titleQueries.Take(3))
         {
             var search = await AniLibertyGet($"{AniLibertyApi}/app/search/releases?query={Uri.EscapeDataString(q)}");
             if (search == null || search.RootElement.ValueKind != JsonValueKind.Array)
                 continue;
 
+            var found = new List<int>();
             foreach (var r in search.RootElement.EnumerateArray().Take(10))
-                if (r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out int n) && !ids.Contains(n))
-                    ids.Add(n);
+                if (r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out int n) && !found.Contains(n))
+                    found.Add(n);
+
+            ids.AddRange(found.Where(n => !ids.Contains(n)));
+
+            // Франшиза: один запрос даёт все релизы тайтла с id Shikimori, вместо запроса каждого найденного релиза.
+            // Не больше 5 запросов франшиз на тайтл; ответы кешируются (anilCache), для других сезонов запросы не повторяются.
+            foreach (int sid in found)
+            {
+                if (franchiseIds.Count > 0 || franchiseCalls >= 5)
+                    break;
+
+                franchiseCalls++;
+                var fr = await AniLibertyGet($"{AniLibertyApi}/anime/franchises/release/{sid}");
+                if (fr == null || fr.RootElement.ValueKind != JsonValueKind.Array)
+                    continue;
+
+                foreach (var f in fr.RootElement.EnumerateArray())
+                {
+                    if (!f.TryGetProperty("franchise_releases", out var frs) || frs.ValueKind != JsonValueKind.Array)
+                        continue;
+
+                    foreach (var fx in frs.EnumerateArray())
+                    {
+                        if (!fx.TryGetProperty("release", out var rel) || rel.ValueKind != JsonValueKind.Object ||
+                            !rel.TryGetProperty("shikimori", out var sh) || sh.ValueKind != JsonValueKind.Object ||
+                            !sh.TryGetProperty("id", out var sid2))
+                            continue;
+
+                        string shiki = sid2.ValueKind == JsonValueKind.Number ? sid2.GetRawText() : sid2.ValueKind == JsonValueKind.String ? sid2.GetString() : null;
+                        if (shiki != null && shikiIds.Contains(shiki) && fx.TryGetProperty("release_id", out var rid) && rid.ValueKind == JsonValueKind.Number && rid.TryGetInt32(out int rn) && !franchiseIds.Contains(rn))
+                            franchiseIds.Add(rn);
+                    }
+                }
+            }
+
+            if (franchiseIds.Count > 0)
+                break;
         }
+
+        // нет франшизы с нужным Shikimori ID — прежний перебор найденных релизов
+        if (franchiseIds.Count > 0)
+            ids = franchiseIds;
 
         // Кандидаты: год релиза (0 — неизвестен) и названия. Год сезона TMDB сначала сравнивается точно,
         // допуск ±1 нужен только если точного совпадения нет (иначе релиз S1 с тем же числом серий подходит и для S2).

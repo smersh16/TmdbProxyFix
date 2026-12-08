@@ -6,6 +6,7 @@
 совпадение названий. Эталон — MAL id релиза против MAL id из таблицы Kometa (tvdb_id кандидата TMDB).
 
 Этапы: fetch (страницы каталога), match (поиск в TMDB), report (отчёт, без запросов), all (по очереди).
+Kino API: kino (MAL id -> карточка и маппинг сезонов, нужен KINOAPI_KEY), kinoreport (отчёт; до ~190 запросов к TMDB для проверки).
 
 Лимиты (пауза между запросами к хосту): TMDB 0.10 с (~10/с), AniLiberty 0.50 с (2/с).
 Три подряд ответа 403/429 от AniLiberty — остановка; повторный запуск продолжит с кеша.
@@ -170,9 +171,169 @@ def stage_report(F, a):
     log("Отчёт:", out)
 
 
+# ---------------------------------------------------------------- Kino API (kinoapi.lampac.dev): MAL id -> TMDB id
+KINO = "https://kinoapi.lampac.dev/api/v1"
+
+
+def shape(o, depth=0):
+    if isinstance(o, dict):
+        return {k: (shape(v, depth + 1) if depth < 3 else type(v).__name__) for k, v in list(o.items())[:25]}
+    if isinstance(o, list):
+        return [shape(o[0], depth + 1), f"... {len(o)} шт."] if o else []
+    return type(o).__name__ if not isinstance(o, str) else f"str:{o[:40]!r}"
+
+
+def find_ids(o, depth=0):
+    """Объект id с полями tmdb/myAnimeList и т.п. в карточке (документация даёт его в примере ответа; обёртка может быть)."""
+    if depth > 4:
+        return None
+    if isinstance(o, dict):
+        v = o.get("id")
+        if isinstance(v, dict) and ("tmdb" in v or "myAnimeList" in v):
+            return v
+        for x in o.values():
+            r = find_ids(x, depth + 1)
+            if r:
+                return r
+    elif isinstance(o, list):
+        for x in o[:3]:
+            r = find_ids(x, depth + 1)
+            if r:
+                return r
+    return None
+
+
+def find_type(o):
+    for d in (o, (o or {}).get("data") if isinstance(o, dict) else None):
+        if isinstance(d, dict):
+            t = d.get("type") or d.get("kind")
+            if isinstance(t, str):
+                return t.lower()
+    return ""
+
+
+def map_rules(b):
+    if isinstance(b, dict):
+        d = b.get("data")
+        if isinstance(d, dict) and isinstance(d.get("mappings"), list):
+            return d["mappings"]
+        for k in ("mappings", "items", "data", "results"):
+            if isinstance(b.get(k), list):
+                return b[k]
+    return b if isinstance(b, list) else []
+
+
+def to_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def stage_kino(F, a):
+    key = a.kinoapi_key
+    if not key:
+        sys.exit("нет ключа Kino API: export KINOAPI_KEY=... в этой же сессии терминала")
+    h = {"Authorization": f"Bearer {key}"}
+    rels = load_releases(F, a)
+    if not rels:
+        sys.exit("нет страниц каталога: сначала fetch")
+    shown, done = False, 0
+    for i, rel in enumerate(rels, 1):
+        mal = (rel.get("mal") or {}).get("id")
+        if not mal:
+            continue
+        rc = F.get("kinoapi", f"card_{mal}", f"{KINO}/titles/by/myanimelist/{mal}?lang=ru", headers=h)
+        if rc.get("status") in (401, 403):
+            log(f"Kino API: отказ доступа ({rc.get('status')}), проверьте ключ"); return
+        rm = F.get("kinoapi", f"map_{mal}", f"{KINO}/anime/mappings/by/myanimelist/{mal}", headers=h)
+        done += 1
+        if not shown and rc.get("status") == 200:
+            shown = True
+            log("структура карточки:", json.dumps(shape(rc.get("body")), ensure_ascii=False)[:1500])
+            log("структура маппинга (HTTP %s):" % rm.get("status"), json.dumps(shape(rm.get("body")), ensure_ascii=False)[:1500])
+        if done % 50 == 0:
+            log(f"[{done}] Kino API")
+    log(f"Kino API: релизов с MAL обработано {done}")
+
+
+def stage_kinoreport(F, a):
+    key = a.tmdb_key
+    kidx = c.kometa_by_tvdb(F)
+    name_ok = {}
+    pr = os.path.join(a.root, "catalog_report.csv")
+    if os.path.exists(pr):
+        for r in csv.DictReader(open(pr, encoding="utf-8")):
+            name_ok[r["release_id"]] = r["true_found_any_query"] == "1"
+    rels = load_releases(F, a)
+    rows, samples = [], []
+    for rel in rels:
+        mal = (rel.get("mal") or {}).get("id")
+        if not mal:
+            continue
+        typ = ((rel.get("type") or {}).get("value")) or ""
+        rc, rm = F.cached("kinoapi", f"card_{mal}"), F.cached("kinoapi", f"map_{mal}")
+        st = (rc or {}).get("status")
+        ids = find_ids(rc.get("body")) if rc and st == 200 else None
+        tmdb = to_int((ids or {}).get("tmdb"))
+        ktype = find_type(rc.get("body")) if rc and st == 200 else ""
+        rules = map_rules(rm.get("body")) if rm and rm.get("status") == 200 else []
+        if st != 200:
+            verdict = f"нет ответа (HTTP {st})"
+        elif not tmdb:
+            verdict = "в карточке нет tmdb id"
+        elif ktype == "movie" or typ == "MOVIE":
+            verdict = "фильм (не проверяем)"
+        else:
+            tv = c.body(F.get("tmdb_tv", f"{tmdb}_en",
+                              f"{TMDB}/tv/{tmdb}?api_key={key}&language=en-US&append_to_response=external_ids"))
+            if not tv:
+                verdict = "tmdb id не найден как сериал"
+            else:
+                tvdb = (tv.get("external_ids") or {}).get("tvdb_id")
+                mals = set()
+                for e in kidx.get(tvdb, []) if tvdb else []:
+                    mals.update(c.mal_ids(e["mal_id"]))
+                verdict = ("подтверждено Kometa" if mal in mals else
+                           "расхождение с Kometa" if mals else "нельзя проверить (нет в Kometa)")
+        nm = (rel.get("name") or {})
+        rows.append({"release_id": rel.get("id"), "type": typ, "year": rel.get("year"), "en": nm.get("english"),
+                     "mal": mal, "kino_tmdb": tmdb or "", "kino_type": ktype, "verdict": verdict,
+                     "rules": len(rules), "name_search_found": int(name_ok.get(str(rel.get("id")), False))})
+        if rules and len(samples) < 4 and any(w in (nm.get("english") or "") for w in ("2nd Season", "Season 2", "Part 2", "3rd Season")):
+            samples.append((nm.get("english"), tmdb, json.dumps(rules[:3], ensure_ascii=False)[:400]))
+    out = os.path.join(a.root, "kino_report.csv")
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader(); w.writerows(rows)
+    N = len(rows)
+    cnt = {}
+    for r in rows:
+        cnt[r["verdict"]] = cnt.get(r["verdict"], 0) + 1
+    log(f"\nРелизов с MAL id: {N}")
+    for k, v in sorted(cnt.items(), key=lambda x: -x[1]):
+        log(f"  {k}: {v}")
+    tv = [r for r in rows if r["type"] != "MOVIE" and r["kino_type"] != "movie"]
+    both = sum(1 for r in tv if r["verdict"] == "подтверждено Kometa" and r["name_search_found"])
+    only_kino = sum(1 for r in tv if r["verdict"] == "подтверждено Kometa" and not r["name_search_found"])
+    only_name = sum(1 for r in tv if r["verdict"] != "подтверждено Kometa" and r["name_search_found"])
+    none = len(tv) - both - only_kino - only_name
+    log(f"Не фильмы: {len(tv)}; верный сериал найден: и Kino, и поиском по названию {both}, только Kino {only_kino}, "
+        f"только поиском по названию {only_name}, ни тем ни другим {none}")
+    log("С правилами маппинга сезонов:", sum(1 for r in rows if r["rules"]), "из", N)
+    for en, t, js in samples:
+        log(f"\nпример маппинга: {en!r} (TMDB {t}): {js}")
+    bad = [r for r in rows if r["verdict"] == "расхождение с Kometa"][:10]
+    if bad:
+        log("\nРасхождения (первые 10):")
+        for r in bad:
+            log(f"  {r['release_id']} {r['en']!r} MAL {r['mal']} -> Kino TMDB {r['kino_tmdb']}")
+    log("Отчёт:", out)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=["fetch", "match", "report", "all"])
+    p.add_argument("stage", choices=["fetch", "match", "report", "all", "kino", "kinoreport"])
     p.add_argument("--data", default="data")
     p.add_argument("--snapshot", default="catalog")
     p.add_argument("--tmdb-key", default=os.environ.get("TMDB_KEY", c.DEFAULT_KEY))
@@ -180,6 +341,7 @@ def main():
     p.add_argument("--limit", type=int, default=50, help="релизов на страницу (проверьте, что API принимает)")
     p.add_argument("--alt-queries", type=int, default=2, help="сколько альтернативных названий релиза отправлять в TMDB")
     p.add_argument("--top", type=int, default=5, help="сколько результатов TMDB брать на запрос")
+    p.add_argument("--kinoapi-key", default=os.environ.get("KINOAPI_KEY"), help="ключ Kino API (лучше через KINOAPI_KEY)")
     p.add_argument("--refresh", action="store_true")
     a = p.parse_args()
     c.install_family_switch()
@@ -188,7 +350,7 @@ def main():
     F = c.Fetcher(a.root, a.refresh, [])
     try:
         for st in (["fetch", "match", "report"] if a.stage == "all" else [a.stage]):
-            {"fetch": stage_fetch, "match": stage_match, "report": stage_report}[st](F, a)
+            {"fetch": stage_fetch, "match": stage_match, "report": stage_report, "kino": stage_kino, "kinoreport": stage_kinoreport}[st](F, a)
     except n.Blocked as e:
         log(str(e)); sys.exit(2)
     log("запросов по источникам:", json.dumps(F.stats, ensure_ascii=False))

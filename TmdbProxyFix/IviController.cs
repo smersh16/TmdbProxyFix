@@ -323,10 +323,10 @@ public class TmdbIviController : BaseController
     static readonly string[] animeLanguages = { "ja", "zh", "ko" };
     static readonly Dictionary<string, (TmdbTvInfo Tv, DateTime ExpiresAt)> tmdbCache = new();
 
-    static bool IsOngoing(TmdbTvInfo tv)
+    internal static bool IsOngoing(TmdbTvInfo tv)
         => tv.NextEpisodeToAir != null || !(tv.Status == "Ended" || tv.Status == "Canceled");
 
-    static bool IsAnime(TmdbTvInfo tv)
+    internal static bool IsAnime(TmdbTvInfo tv)
     {
         if (tv == null || !animeLanguages.Contains(tv.OriginalLanguage))
             return false;
@@ -336,7 +336,7 @@ public class TmdbIviController : BaseController
     }
 
     // Кеш на тайтл (неделя для завершённых, 6 ч для выходящих): сезоны одного сериала используют один ответ.
-    static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
+    internal static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
     {
         string key = $"{tmdbId}:{language}";
         lock (tmdbCache)
@@ -604,7 +604,7 @@ public class TmdbIviController : BaseController
         public Dictionary<string, string> names { get; set; } = new();
     }
 
-    sealed class TmdbTvInfo
+    internal sealed class TmdbTvInfo
     {
         [JsonPropertyName("name")] public string Name { get; set; }
         [JsonPropertyName("original_name")] public string OriginalName { get; set; }
@@ -617,7 +617,7 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("seasons")] public List<TmdbSeasonInfo> Seasons { get; set; }
     }
 
-    sealed class TmdbSeasonInfo
+    internal sealed class TmdbSeasonInfo
     {
         [JsonPropertyName("season_number")] public int SeasonNumber { get; set; }
         [JsonPropertyName("episode_count")] public int EpisodeCount { get; set; }
@@ -652,13 +652,13 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("episode_number")] public int EpisodeNumber { get; set; }
     }
 
-    sealed class TmdbNamed
+    internal sealed class TmdbNamed
     {
         [JsonPropertyName("id")] public int Id { get; set; }
         [JsonPropertyName("name")] public string Name { get; set; }
     }
 
-    sealed class TmdbKeywords
+    internal sealed class TmdbKeywords
     {
         [JsonPropertyName("results")] public List<TmdbNamed> Results { get; set; }
     }

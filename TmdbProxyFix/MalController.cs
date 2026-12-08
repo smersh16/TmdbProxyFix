@@ -27,7 +27,6 @@ public class TmdbMalController : BaseController
 
     static readonly Dictionary<long, (LookupResult Result, DateTime ExpiresAt)> cache = new();
     static readonly Dictionary<long, Task<LookupResult>> inflight = new();
-    static readonly Dictionary<string, (TmdbTvInfo Tv, DateTime ExpiresAt)> tmdbCache = new();
     static readonly Regex seasonSuffixRe = new Regex(@"/season\d+/?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     static readonly TimeSpan finishedLifetime = TimeSpan.FromDays(7);
@@ -93,14 +92,14 @@ public class TmdbMalController : BaseController
 
         try
         {
-            var tv = await GetTmdbTv(tmdbId, "ru");
+            var tv = await TmdbIviController.GetTmdbTv(tmdbId, "ru");
             if (tv == null)
                 result.Failed = true;
             else
             {
-                result.Ongoing = IsOngoing(tv);
+                result.Ongoing = TmdbIviController.IsOngoing(tv);
                 result.Lifetime = result.Ongoing ? ongoingLifetime : finishedLifetime;
-                result.IsAnime = IsAnime(tv);
+                result.IsAnime = TmdbIviController.IsAnime(tv);
 
                 if (result.IsAnime)
                 {
@@ -140,7 +139,7 @@ public class TmdbMalController : BaseController
                     // Английское название — только fallback после русского и оригинального.
                     if (anime == null)
                     {
-                        var english = await GetTmdbTv(tmdbId, "en-US");
+                        var english = await TmdbIviController.GetTmdbTv(tmdbId, "en-US");
                         if (english == null)
                             result.Failed = true;
                         else if (!string.IsNullOrWhiteSpace(english.Name) &&
@@ -393,55 +392,6 @@ public class TmdbMalController : BaseController
         return sb.ToString();
     }
 
-    static bool IsOngoing(TmdbTvInfo tv)
-        => tv.NextEpisodeToAir != null || !(tv.Status == "Ended" || tv.Status == "Canceled");
-
-    static bool IsAnime(TmdbTvInfo tv)
-    {
-        if (tv == null || !(tv.OriginalLanguage == "ja" || tv.OriginalLanguage == "zh" || tv.OriginalLanguage == "ko"))
-            return false;
-
-        return (tv.Genres != null && tv.Genres.Any(g => g?.Id == 16)) ||
-               (tv.Keywords?.Results != null && tv.Keywords.Results.Any(k =>
-                   string.Equals(k?.Name, "anime", StringComparison.OrdinalIgnoreCase)));
-    }
-
-    static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
-    {
-        string key = $"{tmdbId}:{language}";
-        lock (tmdbCache)
-        {
-            if (tmdbCache.TryGetValue(key, out var c) && c.ExpiresAt > DateTime.UtcNow)
-                return c.Tv;
-        }
-
-        string apiKey = CoreInit.conf?.cub?.api_key;
-        if (string.IsNullOrWhiteSpace(apiKey))
-            return null;
-
-        var proxyManager = ModInit.conf.proxyapi?.useproxy == true
-            ? new ProxyManager("tmdb_api", ModInit.conf.proxyapi)
-            : null;
-
-        var (tv, _) = await Http.BaseGetAsync<TmdbTvInfo>(
-            $"https://api.themoviedb.org/3/tv/{tmdbId}?api_key={apiKey}&language={language}&append_to_response=keywords",
-            timeoutSeconds: 10,
-            proxy: proxyManager?.Get(),
-            textJson: true);
-
-        if (tv != null)
-        {
-            lock (tmdbCache)
-            {
-                if (tmdbCache.Count >= 1000)
-                    tmdbCache.Clear();
-                tmdbCache[key] = (tv, DateTime.UtcNow.Add(IsOngoing(tv) ? ongoingLifetime : finishedLifetime));
-            }
-        }
-
-        return tv;
-    }
-
     internal sealed class LookupResult
     {
         public long? MalId { get; set; }
@@ -469,29 +419,6 @@ public class TmdbMalController : BaseController
         public long MalId { get; set; }
         public string Kind { get; set; }
         public int? Year { get; set; }
-    }
-
-    sealed class TmdbTvInfo
-    {
-        [JsonPropertyName("name")] public string Name { get; set; }
-        [JsonPropertyName("original_name")] public string OriginalName { get; set; }
-        [JsonPropertyName("first_air_date")] public string FirstAirDate { get; set; }
-        [JsonPropertyName("status")] public string Status { get; set; }
-        [JsonPropertyName("next_episode_to_air")] public object NextEpisodeToAir { get; set; }
-        [JsonPropertyName("original_language")] public string OriginalLanguage { get; set; }
-        [JsonPropertyName("genres")] public List<TmdbNamed> Genres { get; set; }
-        [JsonPropertyName("keywords")] public TmdbKeywords Keywords { get; set; }
-    }
-
-    sealed class TmdbNamed
-    {
-        [JsonPropertyName("id")] public int Id { get; set; }
-        [JsonPropertyName("name")] public string Name { get; set; }
-    }
-
-    sealed class TmdbKeywords
-    {
-        [JsonPropertyName("results")] public List<TmdbNamed> Results { get; set; }
     }
 
     sealed class GqlResponse

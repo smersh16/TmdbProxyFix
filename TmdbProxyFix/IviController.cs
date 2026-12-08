@@ -21,7 +21,7 @@ namespace TmdbProxy;
 // для остальных сериалов Shikimori не опрашивается.
 // ivi берётся только если у тайтла на Shikimori есть ссылка kind=ivi (externalLinks);
 // сам ivi не ищется. Если ivi не дал нужного числа серий, для аниме берутся названия AniLiberty
-// (релиз должен совпасть по id Shikimori, году и числу серий). Ответ: {"count": число серий на ivi, "names": {"номер": "название"}},
+// (релиз должен входить во франшизу тайтла по MAL ID (tmdbfix/mal) или совпасть по id Shikimori, а также по году и числу серий). Ответ: {"count": число серий на ivi, "names": {"номер": "название"}},
 // заглушки ivi («Серия N») в names не попадают. Пустой ответ: {"count":0,"names":{}}.
 public class TmdbIviController : BaseController
 {
@@ -128,7 +128,7 @@ public class TmdbIviController : BaseController
                 // ivi не дал серий нужной длины — пробуем AniLiberty (только аниме и только при известном числе серий).
                 if ((result == null || result.count == 0 || (count > 0 && result.count != count)) && isAnime && count > 0)
                 {
-                    var anil = await FindAniLiberty(count, year);
+                    var anil = await FindAniLiberty(tmdb_id, count, year);
                     if (anil != null)
                         result = anil;
                     else if (anilFailed)
@@ -387,7 +387,7 @@ public class TmdbIviController : BaseController
         return null;
     }
 
-    static async Task ShikimoriThrottle()
+    internal static async Task ShikimoriThrottle()
     {
         await shikimoriRateLock.WaitAsync();
         try
@@ -524,10 +524,42 @@ public class TmdbIviController : BaseController
     // Релиз AniLiberty подходит сезону, если одновременно: id Shikimori релиза найден в поиске Shikimori по названиям тайтла,
     // год релиза отличается от года сезона не больше чем на 1, ordinal серий — ровно 1..count и названия есть у 80% серий.
     // Если подходящих релизов не один — названия не отдаются (сопоставление неоднозначно).
-    async Task<IviResult> FindAniLiberty(int count, int year)
+    // Релиз AniLiberty принадлежит тайтлу, если его MAL ID входит во франшизу тайтла на Shikimori (tmdbfix/mal).
+    // Если MAL ID у релиза нет, состав франшизы неизвестен или обрезан (50 записей) — прежняя проверка по id Shikimori из поиска.
+    bool AcceptRelease(JsonElement release, HashSet<long> malIds, bool malComplete)
+    {
+        long? malId = null;
+        if (release.TryGetProperty("mal", out var ml) && ml.ValueKind == JsonValueKind.Object &&
+            ml.TryGetProperty("id", out var mid) && mid.ValueKind == JsonValueKind.Number && mid.TryGetInt64(out long mv))
+            malId = mv;
+
+        string shiki = release.TryGetProperty("shikimori", out var sh) && sh.ValueKind == JsonValueKind.Object && sh.TryGetProperty("id", out var sid)
+            ? (sid.ValueKind == JsonValueKind.Number ? sid.GetRawText() : sid.ValueKind == JsonValueKind.String ? sid.GetString() : null)
+            : null;
+
+        bool byMal = malIds != null && malId.HasValue && malIds.Contains(malId.Value);
+        bool rejectedByMal = malIds != null && malComplete && malId.HasValue && !malIds.Contains(malId.Value);
+        bool byShiki = shiki != null && shikiIds.Contains(shiki);
+        return byMal || (!rejectedByMal && byShiki);
+    }
+
+    async Task<IviResult> FindAniLiberty(long tmdbId, int count, int year)
     {
         if (shikiIds.Count == 0 || titleQueries.Count == 0)
             return null;
+
+        var malInfo = await TmdbMalController.Resolve(tmdbId);
+        HashSet<long> malIds = null;
+        if (malInfo != null && (malInfo.MalId.HasValue || (malInfo.FranchiseItems != null && malInfo.FranchiseItems.Count > 0)))
+        {
+            malIds = new HashSet<long>();
+            if (malInfo.MalId.HasValue)
+                malIds.Add(malInfo.MalId.Value);
+            if (malInfo.FranchiseItems != null)
+                foreach (var fi in malInfo.FranchiseItems)
+                    malIds.Add(fi.MalId);
+        }
+        bool malComplete = malInfo != null && !malInfo.FranchiseTruncated && !malInfo.FranchiseFailed && malInfo.FranchiseItems != null;
 
         var ids = new List<int>();
         var franchiseIds = new List<int>();
@@ -565,13 +597,10 @@ public class TmdbIviController : BaseController
 
                     foreach (var fx in frs.EnumerateArray())
                     {
-                        if (!fx.TryGetProperty("release", out var rel) || rel.ValueKind != JsonValueKind.Object ||
-                            !rel.TryGetProperty("shikimori", out var sh) || sh.ValueKind != JsonValueKind.Object ||
-                            !sh.TryGetProperty("id", out var sid2))
+                        if (!fx.TryGetProperty("release", out var rel) || rel.ValueKind != JsonValueKind.Object)
                             continue;
 
-                        string shiki = sid2.ValueKind == JsonValueKind.Number ? sid2.GetRawText() : sid2.ValueKind == JsonValueKind.String ? sid2.GetString() : null;
-                        if (shiki != null && shikiIds.Contains(shiki) && fx.TryGetProperty("release_id", out var rid) && rid.ValueKind == JsonValueKind.Number && rid.TryGetInt32(out int rn) && !franchiseIds.Contains(rn))
+                        if (AcceptRelease(rel, malIds, malComplete) && fx.TryGetProperty("release_id", out var rid) && rid.ValueKind == JsonValueKind.Number && rid.TryGetInt32(out int rn) && !franchiseIds.Contains(rn))
                             franchiseIds.Add(rn);
                     }
                 }
@@ -596,10 +625,7 @@ public class TmdbIviController : BaseController
                 continue;
 
             var root = doc.RootElement;
-            string shiki = root.TryGetProperty("shikimori", out var sh) && sh.ValueKind == JsonValueKind.Object && sh.TryGetProperty("id", out var sid)
-                ? (sid.ValueKind == JsonValueKind.Number ? sid.GetRawText() : sid.ValueKind == JsonValueKind.String ? sid.GetString() : null)
-                : null;
-            if (shiki == null || !shikiIds.Contains(shiki))
+            if (!AcceptRelease(root, malIds, malComplete))
                 continue;
 
             int ry = root.TryGetProperty("year", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetInt32(out int yv) ? yv : 0;

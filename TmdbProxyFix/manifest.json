@@ -4,6 +4,7 @@
   "tree": [
     "Controller.cs",
     "IviController.cs",
+    "MalController.cs",
     "Model.cs",
     "ModInit.cs",
     "ModuleConf.cs",

@@ -7,6 +7,8 @@
 
 Этапы: fetch (страницы каталога), match (поиск в TMDB), report (отчёт, без запросов), all (по очереди).
 Kino API: kino (MAL id -> карточка и маппинг сезонов, нужен KINOAPI_KEY), kinoreport (отчёт; до ~190 запросов к TMDB для проверки).
+Обратное направление (индекс каталога AniLiberty, fetch --pages 38): reverse (TMDB id -> MAL через Kino, нужен KINOAPI_KEY),
+reversereport (отчёт, без запросов; выборка TMDB берётся из снимка names).
 
 Лимиты (пауза между запросами к хосту): TMDB 0.10 с (~10/с), AniLiberty 0.50 с (2/с).
 Три подряд ответа 403/429 от AniLiberty — остановка; повторный запуск продолжит с кеша.
@@ -398,9 +400,115 @@ def stage_kinoreport(F, a):
     log("Отчёт:", out)
 
 
+# ---------------------------------------------------------------- обратное направление: TMDB -> MAL (Kino) -> релиз AniLiberty (индекс каталога)
+def load_index(F, a):
+    rels = []
+    for pg in range(1, a.index_pages + 1):
+        rels += page_items(body(F.cached("aniliberty_catalog", f"p{pg}_l{a.limit}")))
+    idx = {}
+    for r in rels:
+        mal = (r.get("mal") or {}).get("id")
+        if mal:
+            idx.setdefault(mal, []).append(r)
+    return rels, idx
+
+
+def names_ids(a):
+    pth = os.path.join(a.data, a.names_snapshot, "names_sample.json")
+    if not os.path.exists(pth):
+        sys.exit(f"нет {pth}: нужна выборка TMDB из anilib_names.py run")
+    return json.load(open(pth))
+
+
+def stage_reverse(F, a):
+    key = a.kinoapi_key
+    if not key:
+        sys.exit("нет ключа Kino API: export KINOAPI_KEY=... в этой же сессии терминала")
+    h = {"Authorization": f"Bearer {key}"}
+    ids = names_ids(a)
+    shown = False
+    for i, tid in enumerate(ids, 1):
+        r = F.get("kinoapi", f"tmap_{tid}", f"{KINO}/anime/mappings/by/tmdb/{tid}?type=tv", headers=h)
+        if r.get("status") in (401, 403):
+            log(f"Kino API: отказ доступа ({r.get('status')}), проверьте ключ"); return
+        if not shown and r.get("status") == 200:
+            shown = True
+            log("структура ответа by/tmdb:", json.dumps(shape(r.get("body")), ensure_ascii=False)[:1500])
+        if i % 50 == 0 or i == len(ids):
+            log(f"[{i}/{len(ids)}] Kino API (by/tmdb)")
+
+
+def stage_reversereport(F, a):
+    rels, idx = load_index(F, a)
+    log(f"Индекс каталога AniLiberty: релизов {len(rels)}, с MAL id {sum(len(v) for v in idx.values())}, "
+        f"уникальных MAL id {len(idx)}, MAL id с несколькими релизами {sum(1 for v in idx.values() if len(v) > 1)}")
+    if len(rels) < 1800:
+        log("ВНИМАНИЕ: каталог загружен не полностью (в нём 1892 релиза): запустите fetch с --pages 38")
+    ids = names_ids(a)
+    N = F2 = c.Fetcher(os.path.join(a.data, a.names_snapshot))
+    found_names = {}
+    pr = os.path.join(a.data, a.names_snapshot, "names_report.csv")
+    if os.path.exists(pr):
+        for r in csv.DictReader(open(pr, encoding="utf-8")):
+            found_names[int(r["tmdb_id"])] = r["any_match"] == "1"
+    cat, rows, rules_total, rules_in = {}, [], 0, 0
+    for tid in ids:
+        rec = F.cached("kinoapi", f"tmap_{tid}")
+        st = (rec or {}).get("status")
+        tv = c.body(F2.cached("tmdb_tv", f"{tid}_en")) or {}
+        name, year = tv.get("name"), (tv.get("first_air_date") or "")[:4]
+        rules = map_rules(rec.get("body")) if rec and st == 200 else []
+        mals = []
+        for r in rules:
+            for m in (c.mal_ids(r["mal_id"]) if r.get("mal_id") else []):
+                if m not in mals:
+                    mals.append(m)
+        hit = [m for m in mals if m in idx]
+        rules_total += len(mals); rules_in += len(hit)
+        if st != 200:
+            k = f"нет ответа Kino (HTTP {st})"
+        elif not mals:
+            k = "в правилах нет MAL id"
+        elif not hit:
+            k = "ни один MAL id нет в каталоге AniLiberty"
+        elif len(hit) < len(mals):
+            k = "часть MAL id (сезонов) есть в каталоге"
+        else:
+            k = "все MAL id есть в каталоге"
+        cat[k] = cat.get(k, 0) + 1
+        rows.append({"tmdb_id": tid, "name": name, "year": year, "verdict": k, "mal_ids": len(mals), "mal_in_catalog": len(hit),
+                     "name_search_found": int(found_names.get(tid, False))})
+    out = os.path.join(a.root, "reverse_report.csv")
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader(); w.writerows(rows)
+    total = len(rows)
+    log(f"\nТайтлов TMDB: {total}")
+    for k, v in sorted(cat.items(), key=lambda x: -x[1]):
+        log(f"  {k}: {v}")
+    anyhit = [r for r in rows if r["mal_in_catalog"]]
+    log(f"Есть в AniLiberty по MAL id (хотя бы один сезон): {len(anyhit)} ({100 * len(anyhit) // max(total, 1)}%); "
+        f"MAL id в правилах всего {rules_total}, из них в каталоге {rules_in}")
+    if found_names:
+        both = sum(1 for r in anyhit if r["name_search_found"])
+        log(f"Сравнение с поиском по названиям (прежний тест, {sum(found_names.values())} найдено): оба {both}, "
+            f"только индекс MAL {len(anyhit) - both}, только названия {sum(1 for r in rows if r['name_search_found'] and not r['mal_in_catalog'])}")
+    nf = [r for r in rows if r["name_search_found"] and not r["mal_in_catalog"]][:10]
+    if nf:
+        log("\nНайдены поиском по названию, но не по MAL (первые 10): TMDB | год | verdict")
+        for r in nf:
+            log(f"  {r['tmdb_id']} {r['name']!r} | {r['year']} | {r['verdict']}")
+    ni = [r for r in rows if r["verdict"].startswith("ни один")][:15]
+    if ni:
+        log("\nНет в каталоге AniLiberty (первые 15): TMDB | год | название")
+        for r in ni:
+            log(f"  {r['tmdb_id']} | {r['year']} | {r['name']!r}")
+    log("Отчёт:", out)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=["fetch", "match", "report", "all", "kino", "kinoreport"])
+    p.add_argument("stage", choices=["fetch", "match", "report", "all", "kino", "kinoreport", "reverse", "reversereport"])
     p.add_argument("--data", default="data")
     p.add_argument("--snapshot", default="catalog")
     p.add_argument("--tmdb-key", default=os.environ.get("TMDB_KEY", c.DEFAULT_KEY))
@@ -409,6 +517,8 @@ def main():
     p.add_argument("--alt-queries", type=int, default=2, help="сколько альтернативных названий релиза отправлять в TMDB")
     p.add_argument("--top", type=int, default=5, help="сколько результатов TMDB брать на запрос")
     p.add_argument("--kinoapi-key", default=os.environ.get("KINOAPI_KEY"), help="ключ Kino API (лучше через KINOAPI_KEY)")
+    p.add_argument("--index-pages", type=int, default=38, help="страниц каталога AniLiberty для индекса (limit 50, всего 38)")
+    p.add_argument("--names-snapshot", default="names", help="снимок с выборкой TMDB от anilib_names.py (names_sample.json)")
     p.add_argument("--refresh", action="store_true")
     a = p.parse_args()
     c.install_family_switch()
@@ -417,7 +527,7 @@ def main():
     F = c.Fetcher(a.root, a.refresh, [])
     try:
         for st in (["fetch", "match", "report"] if a.stage == "all" else [a.stage]):
-            {"fetch": stage_fetch, "match": stage_match, "report": stage_report, "kino": stage_kino, "kinoreport": stage_kinoreport}[st](F, a)
+            {"fetch": stage_fetch, "match": stage_match, "report": stage_report, "kino": stage_kino, "kinoreport": stage_kinoreport, "reverse": stage_reverse, "reversereport": stage_reversereport}[st](F, a)
     except n.Blocked as e:
         log(str(e)); sys.exit(2)
     log("запросов по источникам:", json.dumps(F.stats, ensure_ascii=False))

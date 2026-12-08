@@ -16,7 +16,7 @@ Kino API: kino (MAL id -> карточка и маппинг сезонов, н�
   python3 -u anilib_catalog.py match --data data --snapshot catalog
   python3 anilib_catalog.py report --data data --snapshot catalog
 """
-import argparse, csv, json, os, sys, urllib.parse
+import argparse, csv, json, os, re, sys, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collect as c
@@ -215,6 +215,8 @@ def find_type(o):
 def map_rules(b):
     if isinstance(b, dict):
         d = b.get("data")
+        if isinstance(d, dict) and "season_number" in d:
+            return [d]  # by/myanimelist отдаёт одно правило: tmdb_id, season_number, episode_offset
         if isinstance(d, dict) and isinstance(d.get("mappings"), list):
             return d["mappings"]
         for k in ("mappings", "items", "data", "results"):
@@ -228,6 +230,17 @@ def to_int(v):
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def name_season(en):
+    """Грубая оценка сезона по английскому названию (приближение, не GetSeason модуля)."""
+    t = en or ""
+    m = (re.search(r"\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b", t, re.I) or re.search(r"\bSeason\s+(\d{1,2})\b", t, re.I))
+    if m:
+        return int(m.group(1))
+    if re.search(r"\bSecond Season\b", t, re.I):
+        return 2
+    return 1
 
 
 def stage_kino(F, a):
@@ -278,6 +291,7 @@ def stage_kinoreport(F, a):
         tmdb = to_int((ids or {}).get("tmdb"))
         ktype = find_type(rc.get("body")) if rc and st == 200 else ""
         rules = map_rules(rm.get("body")) if rm and rm.get("status") == 200 else []
+        rule = rules[0] if rules else {}
         if st != 200:
             verdict = f"нет ответа (HTTP {st})"
         elif not tmdb:
@@ -299,9 +313,10 @@ def stage_kinoreport(F, a):
         nm = (rel.get("name") or {})
         rows.append({"release_id": rel.get("id"), "type": typ, "year": rel.get("year"), "en": nm.get("english"),
                      "mal": mal, "kino_tmdb": tmdb or "", "kino_type": ktype, "verdict": verdict,
-                     "rules": len(rules), "name_search_found": int(name_ok.get(str(rel.get("id")), False))})
+                     "rules": len(rules), "map_tmdb": rule.get("tmdb_id", ""), "kino_season": rule.get("season_number", ""),
+                     "kino_offset": rule.get("episode_offset", ""), "name_season": name_season(nm.get("english")), "name_search_found": int(name_ok.get(str(rel.get("id")), False))})
         if rules and len(samples) < 4 and any(w in (nm.get("english") or "") for w in ("2nd Season", "Season 2", "Part 2", "3rd Season")):
-            samples.append((nm.get("english"), tmdb, json.dumps(rules[:3], ensure_ascii=False)[:400]))
+            samples.append((nm.get("english"), tmdb, json.dumps(rule, ensure_ascii=False)[:400]))
     out = os.path.join(a.root, "kino_report.csv")
     with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -321,6 +336,18 @@ def stage_kinoreport(F, a):
     log(f"Не фильмы: {len(tv)}; верный сериал найден: и Kino, и поиском по названию {both}, только Kino {only_kino}, "
         f"только поиском по названию {only_name}, ни тем ни другим {none}")
     log("С правилами маппинга сезонов:", sum(1 for r in rows if r["rules"]), "из", N)
+    withmap = [r for r in rows if r["rules"] and r["verdict"] != "фильм (не проверяем)"]
+    tm = [r for r in withmap if r["kino_tmdb"] and r["map_tmdb"] and str(r["kino_tmdb"]) != str(r["map_tmdb"])]
+    log(f"Карточка и маппинг дают разный TMDB id: {len(tm)} из {len(withmap)}")
+    ss = [r for r in withmap if r["kino_season"] != ""]
+    agree = [r for r in ss if int(r["kino_season"]) == int(r["name_season"])]
+    log(f"Сезон Kino совпал с сезоном из названия (грубая оценка по английскому названию): {len(agree)} из {len(ss)}; "
+        f"сезон 1 у Kino: {sum(1 for r in ss if int(r['kino_season']) == 1)}, со смещением серий: {sum(1 for r in ss if str(r['kino_offset']) not in ('', '0'))}")
+    dis = [r for r in ss if int(r["kino_season"]) != int(r["name_season"])]
+    if dis:
+        log("Сезон Kino != сезон из названия (первые 15): название | из названия | Kino season | offset")
+        for r in dis[:15]:
+            log(f"  {r['en']!r} | {r['name_season']} | {r['kino_season']} | {r['kino_offset']}")
     for en, t, js in samples:
         log(f"\nпример маппинга: {en!r} (TMDB {t}): {js}")
     bad = [r for r in rows if r["verdict"] == "расхождение с Kometa"][:10]

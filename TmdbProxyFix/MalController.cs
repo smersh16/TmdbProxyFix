@@ -179,8 +179,7 @@ public class TmdbMalController : BaseController
 
         lock (cache)
         {
-            if (cache.Count >= 1000)
-                cache.Clear();
+            TmdbIviController.Evict(cache, 1000);
 
             cache[tmdbId] = (result, DateTime.UtcNow.Add(result.Lifetime));
         }

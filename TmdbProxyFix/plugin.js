@@ -97,6 +97,9 @@
       // Русские названия с ivi, а если там нет подходящих — с AniLiberty. Сервер сам проверяет по TMDB, что это аниме, и берёт ссылку на ivi у тайтла
       // на Shikimori; без ссылки ivi не используется. Для не-аниме сервер сразу отвечает пусто.
       // Подставляются только вместо заглушек и только если число серий на ivi совпадает с TMDB.
+      // Ответы сервера кешируются на время жизни страницы (повторное открытие сезона не делает запрос); сбой и таймаут не запоминаются.
+      var iviCache = {};
+
       function iviNames(tmdbId, season, eps, done) {
         var finished = false;
         function finish() {
@@ -105,16 +108,7 @@
           done();
         }
 
-        var timer = setTimeout(finish, 20000);
-        var net = new Lampa.Reguest();
-        net.timeout(20000);
-        // count и year нужны серверу для выбора релиза AniLiberty (число серий и год сезона).
-        var first = eps.map(function (e) { return e.air_date; }).filter(Boolean).sort()[0];
-        var year = first ? parseInt(first.slice(0, 4)) || 0 : 0;
-        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season + '&count=' + eps.length + '&year=' + year;
-
-        net.silent(account(url), function (r) {
-          clearTimeout(timer);
+        function apply(r) {
           try {
             if (r && r.names && r.count == eps.length) {
               eps.forEach(function (e) {
@@ -123,6 +117,26 @@
               });
             }
           } catch (err) { }
+        }
+
+        // count и year нужны серверу для выбора релиза AniLiberty (число серий и год сезона).
+        var first = eps.map(function (e) { return e.air_date; }).filter(Boolean).sort()[0];
+        var year = first ? parseInt(first.slice(0, 4)) || 0 : 0;
+        var url = '{localhost}/tmdbfix/ivi?tmdb_id=' + tmdbId + '&season=' + season + '&count=' + eps.length + '&year=' + year;
+
+        if (iviCache[url]) {
+          apply(iviCache[url]);
+          return finish();
+        }
+
+        var timer = setTimeout(finish, 20000);
+        var net = new Lampa.Reguest();
+        net.timeout(20000);
+
+        net.silent(account(url), function (r) {
+          clearTimeout(timer);
+          if (r && typeof r == 'object') iviCache[url] = r;
+          if (!finished) apply(r);
           finish();
         }, function () {
           clearTimeout(timer);

@@ -143,8 +143,7 @@ public class TmdbIviController : BaseController
 
         lock (cache)
         {
-            if (cache.Count >= 1000)
-                cache.Clear();
+            Evict(cache, 1000);
 
             cache[key] = (json, DateTime.UtcNow.Add(lifetime));
         }
@@ -203,8 +202,7 @@ public class TmdbIviController : BaseController
 
         lock (seasonsCache)
         {
-            if (seasonsCache.Count >= 1000)
-                seasonsCache.Clear();
+            Evict(seasonsCache, 1000);
 
             seasonsCache[tmdb_id] = (json, DateTime.UtcNow.Add(lifetime));
         }
@@ -301,6 +299,23 @@ public class TmdbIviController : BaseController
         return info.IviBase;
     }
 
+    // Вместо полной очистки кеша при переполнении: сначала удаляются просроченные записи,
+    // затем самые старые, пока не останется 3/4 лимита. Вызывать под lock кеша.
+    internal static void Evict<TKey, TValue>(Dictionary<TKey, (TValue, DateTime)> dict, int max)
+    {
+        if (dict.Count < max)
+            return;
+
+        var now = DateTime.UtcNow;
+        foreach (var k in dict.Where(x => x.Value.Item2 <= now).Select(x => x.Key).ToList())
+            dict.Remove(k);
+
+        int keep = max * 3 / 4;
+        if (dict.Count > keep)
+            foreach (var k in dict.OrderBy(x => x.Value.Item2).Take(dict.Count - keep).Select(x => x.Key).ToList())
+                dict.Remove(k);
+    }
+
     internal static async Task ShikimoriThrottle()
     {
         await shikimoriRateLock.WaitAsync();
@@ -363,8 +378,7 @@ public class TmdbIviController : BaseController
         {
             lock (tmdbCache)
             {
-                if (tmdbCache.Count >= 1000)
-                    tmdbCache.Clear();
+                Evict(tmdbCache, 1000);
 
                 tmdbCache[key] = (tv, DateTime.UtcNow.Add(IsOngoing(tv) ? ongoingLifetime : finishedLifetime));
             }
@@ -428,7 +442,7 @@ public class TmdbIviController : BaseController
 
         foreach (string q in titleQueries.Take(3))
         {
-            var search = await AniLibertyGet($"{AniLibertyApi}/app/search/releases?query={Uri.EscapeDataString(q)}");
+            var search = await AniLibertyGet($"{AniLibertyApi}/app/search/releases?query={Uri.EscapeDataString(q)}", AnilListTtl);
             if (search == null || search.RootElement.ValueKind != JsonValueKind.Array)
                 continue;
 
@@ -447,7 +461,7 @@ public class TmdbIviController : BaseController
                     break;
 
                 franchiseCalls++;
-                var fr = await AniLibertyGet($"{AniLibertyApi}/anime/franchises/release/{sid}");
+                var fr = await AniLibertyGet($"{AniLibertyApi}/anime/franchises/release/{sid}", AnilListTtl);
                 if (fr == null || fr.RootElement.ValueKind != JsonValueKind.Array)
                     continue;
 
@@ -491,7 +505,7 @@ public class TmdbIviController : BaseController
 
         foreach (int id in ids)
         {
-            var doc = await AniLibertyGet($"{AniLibertyApi}/anime/releases/{id}");
+            var doc = await AniLibertyGet($"{AniLibertyApi}/anime/releases/{id}", AnilReleaseTtl);
             if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
                 continue;
 
@@ -533,32 +547,43 @@ public class TmdbIviController : BaseController
         return pool.Count == 1 ? pool[0].Result : null;
     }
 
-    async Task<JsonDocument> AniLibertyGet(string url)
+    // Поиск и франшизы у вышедших тайтлов меняются редко (сутки), у выходящих — 6 часов;
+    // сами релизы вышедших тайтлов — неделя.
+    TimeSpan AnilListTtl => ongoing ? ongoingLifetime : TimeSpan.FromDays(1);
+    TimeSpan AnilReleaseTtl => ongoing ? ongoingLifetime : finishedLifetime;
+    static readonly TimeSpan anilErrorTtl = TimeSpan.FromMinutes(5);
+
+    // Ошибка ответа запоминается на 5 минут (null в кеше): при сбое или лимите AniLiberty запросы не повторяются подряд.
+    async Task<JsonDocument> AniLibertyGet(string url, TimeSpan ttl)
     {
         lock (anilCache)
         {
             if (anilCache.TryGetValue(url, out var c) && c.ExpiresAt > DateTime.UtcNow)
+            {
+                if (c.Doc == null)
+                    anilFailed = true;
+
                 return c.Doc;
+            }
         }
 
         string text = await Http.Get(url, timeoutSeconds: 10);
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            anilFailed = true;
-            return null;
-        }
 
-        JsonDocument doc;
-        try { doc = JsonDocument.Parse(text); }
-        catch (JsonException) { anilFailed = true; return null; }
+        JsonDocument doc = null;
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            try { doc = JsonDocument.Parse(text); }
+            catch (JsonException) { }
+        }
 
         lock (anilCache)
         {
-            if (anilCache.Count >= 500)
-                anilCache.Clear();
-
-            anilCache[url] = (doc, DateTime.UtcNow.Add(ongoingLifetime));
+            Evict(anilCache, 500);
+            anilCache[url] = (doc, DateTime.UtcNow.Add(doc == null ? anilErrorTtl : ttl));
         }
+
+        if (doc == null)
+            anilFailed = true;
 
         return doc;
     }

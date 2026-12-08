@@ -292,6 +292,7 @@ def stage_kinoreport(F, a):
         ktype = find_type(rc.get("body")) if rc and st == 200 else ""
         rules = map_rules(rm.get("body")) if rm and rm.get("status") == 200 else []
         rule = rules[0] if rules else {}
+        tmdb_seasons = {}
         if st != 200:
             verdict = f"нет ответа (HTTP {st})"
         elif not tmdb:
@@ -304,6 +305,7 @@ def stage_kinoreport(F, a):
             if not tv:
                 verdict = "tmdb id не найден как сериал"
             else:
+                tmdb_seasons = {x.get("season_number"): x.get("episode_count") for x in (tv.get("seasons") or [])}
                 tvdb = (tv.get("external_ids") or {}).get("tvdb_id")
                 mals = set()
                 for e in kidx.get(tvdb, []) if tvdb else []:
@@ -311,10 +313,20 @@ def stage_kinoreport(F, a):
                 verdict = ("подтверждено Kometa" if mal in mals else
                            "расхождение с Kometa" if mals else "нельзя проверить (нет в Kometa)")
         nm = (rel.get("name") or {})
+        # проверка по структуре TMDB: есть ли сезон и помещаются ли серии (смещение + число серий релиза) в его длину
+        fit, ksn, koff, tot = "", rule.get("season_number"), rule.get("episode_offset") or 0, rel.get("episodes_total")
+        if isinstance(ksn, int) and tmdb_seasons:
+            ec = tmdb_seasons.get(ksn)
+            if ksn not in tmdb_seasons:
+                fit = "сезона нет в TMDB"
+            elif not isinstance(tot, int) or not ec:
+                fit = "нет данных о числе серий"
+            else:
+                fit = "помещается" if koff + tot <= ec else f"не помещается ({koff}+{tot}>{ec})"
         rows.append({"release_id": rel.get("id"), "type": typ, "year": rel.get("year"), "en": nm.get("english"),
                      "mal": mal, "kino_tmdb": tmdb or "", "kino_type": ktype, "verdict": verdict,
                      "rules": len(rules), "map_tmdb": rule.get("tmdb_id", ""), "kino_season": rule.get("season_number", ""),
-                     "kino_offset": rule.get("episode_offset", ""), "name_season": name_season(nm.get("english")), "name_search_found": int(name_ok.get(str(rel.get("id")), False))})
+                     "kino_offset": rule.get("episode_offset", ""), "name_season": name_season(nm.get("english")), "fit": fit, "episodes_total": tot, "name_search_found": int(name_ok.get(str(rel.get("id")), False))})
         if rules and len(samples) < 4 and any(w in (nm.get("english") or "") for w in ("2nd Season", "Season 2", "Part 2", "3rd Season")):
             samples.append((nm.get("english"), tmdb, json.dumps(rule, ensure_ascii=False)[:400]))
     out = os.path.join(a.root, "kino_report.csv")
@@ -351,6 +363,31 @@ def stage_kinoreport(F, a):
         log("Сезон Kino != сезон из названия (первые 15): название | из названия | Kino season | offset")
         for r in dis[:15]:
             log(f"  {r['en']!r} | {r['name_season']} | {r['kino_season']} | {r['kino_offset']}")
+    fits = {}
+    for r in rows:
+        if r["fit"]:
+            k = "не помещается" if r["fit"].startswith("не помещается") else r["fit"]
+            fits[k] = fits.get(k, 0) + 1
+    log("Правило Kino против структуры TMDB (сезон существует, смещение + серии релиза <= серий сезона TMDB):", fits)
+    bad_fit = [r for r in rows if r["fit"] and r["fit"] != "помещается" and r["fit"] != "нет данных о числе серий"]
+    if bad_fit:
+        log("Не сходится (первые 15): название | сезон Kino | смещение | серий в релизе | итог")
+        for r in bad_fit[:15]:
+            log(f"  {r['en']!r} | {r['kino_season']} | {r['kino_offset']} | {r['episodes_total']} | {r['fit']}")
+    for title, vv in (("нет ответа Kino", lambda r: r["verdict"].startswith("нет ответа")),
+                      ("tmdb id не найден как сериал", lambda r: r["verdict"] == "tmdb id не найден как сериал"),
+                      ("нет в Kometa (не проверить)", lambda r: r["verdict"].startswith("нельзя проверить")),
+                      ("карточка и маппинг дают разный TMDB id", lambda r: r["kino_tmdb"] and r["map_tmdb"] and str(r["kino_tmdb"]) != str(r["map_tmdb"]))):
+        xs = [r for r in rows if vv(r)]
+        if xs:
+            log(f"\n{title} ({len(xs)}), первые 8: тип | год | название | kino tmdb | маппинг tmdb")
+            for r in xs[:8]:
+                log(f"  {r['type']} | {r['year']} | {r['en']!r} | {r['kino_tmdb']} | {r['map_tmdb']}")
+    nulls_t = {}
+    for r in rows:
+        if r["rules"] and not isinstance(r["kino_season"], int):
+            nulls_t[r["type"]] = nulls_t.get(r["type"], 0) + 1
+    log("Правило без season_number по типам релиза:", nulls_t)
     for en, t, js in samples:
         log(f"\nпример маппинга: {en!r} (TMDB {t}): {js}")
     bad = [r for r in rows if r["verdict"] == "расхождение с Kometa"][:10]

@@ -339,10 +339,13 @@ def stage_kinoreport(F, a):
     withmap = [r for r in rows if r["rules"] and r["verdict"] != "фильм (не проверяем)"]
     tm = [r for r in withmap if r["kino_tmdb"] and r["map_tmdb"] and str(r["kino_tmdb"]) != str(r["map_tmdb"])]
     log(f"Карточка и маппинг дают разный TMDB id: {len(tm)} из {len(withmap)}")
-    ss = [r for r in withmap if r["kino_season"] != ""]
+    ss = [r for r in withmap if isinstance(r["kino_season"], int)]  # season_number бывает null
+    nulls = [r for r in withmap if not isinstance(r["kino_season"], int)]
+    if nulls:
+        log(f"У Kino season_number пустой (null): {len(nulls)}; первые: {[r['en'] for r in nulls[:5]]}")
     agree = [r for r in ss if int(r["kino_season"]) == int(r["name_season"])]
     log(f"Сезон Kino совпал с сезоном из названия (грубая оценка по английскому названию): {len(agree)} из {len(ss)}; "
-        f"сезон 1 у Kino: {sum(1 for r in ss if int(r['kino_season']) == 1)}, со смещением серий: {sum(1 for r in ss if str(r['kino_offset']) not in ('', '0'))}")
+        f"сезон 1 у Kino: {sum(1 for r in ss if int(r['kino_season']) == 1)}, со смещением серий: {sum(1 for r in ss if isinstance(r['kino_offset'], int) and r['kino_offset'] != 0)}")
     dis = [r for r in ss if int(r["kino_season"]) != int(r["name_season"])]
     if dis:
         log("Сезон Kino != сезон из названия (первые 15): название | из названия | Kino season | offset")

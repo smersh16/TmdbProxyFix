@@ -10,6 +10,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -27,6 +28,7 @@ public class TmdbMalController : BaseController
     static readonly Dictionary<long, (LookupResult Result, DateTime ExpiresAt)> cache = new();
     static readonly Dictionary<long, Task<LookupResult>> inflight = new();
     static readonly Dictionary<string, (TmdbTvInfo Tv, DateTime ExpiresAt)> tmdbCache = new();
+    static readonly Regex seasonSuffixRe = new Regex(@"/season\d+/?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     static readonly TimeSpan finishedLifetime = TimeSpan.FromDays(7);
     static readonly TimeSpan ongoingLifetime = TimeSpan.FromHours(6);
@@ -39,11 +41,14 @@ public class TmdbMalController : BaseController
         if (tmdb_id <= 0)
             return JsonText(null);
 
-        return JsonText(await Resolve(tmdb_id));
+        var info = await Resolve(tmdb_id);
+        await EnsureFranchise(info);
+        return JsonText(info);
     }
 
-    // MAL ID тайтла и состав его франшизы на Shikimori. Общий кеш и объединение одновременных запросов;
-    // вызывается и из IviController (проверка релизов AniLiberty).
+    // Единственная точка обращения к Shikimori: поиск тайтла по названиям TMDB (один запрос на название) даёт
+    // MAL ID, id Shikimori, франшизу и ссылку на ivi. Общий кеш и объединение одновременных запросов;
+    // вызывается и из IviController. Состав франшизы запрашивается отдельно и только по требованию (EnsureFranchise).
     internal static async Task<LookupResult> Resolve(long tmdb_id)
     {
         if (tmdb_id <= 0)
@@ -93,39 +98,47 @@ public class TmdbMalController : BaseController
                 result.Failed = true;
             else
             {
-                result.Lifetime = IsOngoing(tv) ? ongoingLifetime : finishedLifetime;
+                result.Ongoing = IsOngoing(tv);
+                result.Lifetime = result.Ongoing ? ongoingLifetime : finishedLifetime;
+                result.IsAnime = IsAnime(tv);
 
-                if (IsAnime(tv))
+                if (result.IsAnime)
                 {
                     int year = 0;
                     if (!string.IsNullOrEmpty(tv.FirstAirDate) && tv.FirstAirDate.Length >= 4)
                         int.TryParse(tv.FirstAirDate[..4], NumberStyles.None, CultureInfo.InvariantCulture, out year);
 
-                    var queries = new List<string>();
+                    var queries = result.Queries;
                     AddQuery(queries, tv.Name);
                     AddQuery(queries, tv.OriginalName);
 
-                    foreach (var query in queries)
+                    GqlAnime anime = null;
+
+                    async Task<GqlAnime> Search(string query)
                     {
                         var found = await SearchShikimori(query);
                         if (found.Failed)
                         {
                             result.Failed = true;
-                            continue;
+                            return null;
                         }
 
-                        var exact = found.Animes?.Where(a => IsTitleOf(query, a)).ToList();
-                        var anime = exact == null ? null : SelectExact(exact, year);
-                        if (TryGetMalId(anime, out long malId))
-                        {
-                            result.MalId = malId;
-                            result.Franchise = anime.Franchise;
+                        foreach (var item in found.Animes.Where(x => !string.IsNullOrEmpty(x.Id)))
+                            result.ShikiIds.Add(item.Id);
+
+                        var exact = found.Animes.Where(x => queries.Any(q => IsTitleOf(q, x))).ToList();
+                        return SelectExact(exact, year);
+                    }
+
+                    foreach (var query in queries.ToList())
+                    {
+                        anime = await Search(query);
+                        if (anime != null)
                             break;
-                        }
                     }
 
                     // Английское название — только fallback после русского и оригинального.
-                    if (!result.MalId.HasValue)
+                    if (anime == null)
                     {
                         var english = await GetTmdbTv(tmdbId, "en-US");
                         if (english == null)
@@ -133,19 +146,19 @@ public class TmdbMalController : BaseController
                         else if (!string.IsNullOrWhiteSpace(english.Name) &&
                             !queries.Any(x => Normalize(x) == Normalize(english.Name)))
                         {
-                            var found = await SearchShikimori(english.Name);
-                            if (found.Failed)
-                                result.Failed = true;
-                            else
-                            {
-                                var exact = found.Animes?.Where(a => IsTitleOf(english.Name, a)).ToList();
-                                var anime = exact == null ? null : SelectExact(exact, year);
-                                if (TryGetMalId(anime, out long malId))
-                                {
-                                    result.MalId = malId;
-                                    result.Franchise = anime.Franchise;
-                                }
-                            }
+                            queries.Add(english.Name.Trim());
+                            anime = await Search(english.Name);
+                        }
+                    }
+
+                    if (anime != null)
+                    {
+                        result.Found = true;
+                        result.IviBase = ParseIviBase(anime);
+                        if (TryGetMalId(anime, out long malId))
+                        {
+                            result.MalId = malId;
+                            result.Franchise = anime.Franchise;
                         }
                     }
                 }
@@ -161,33 +174,8 @@ public class TmdbMalController : BaseController
             result.Failed = true;
         }
 
-        // Состав франшизы Shikimori: нужен, чтобы признать релизы других сезонов (у них свой MAL ID) частью этого тайтла.
-        if (result.MalId.HasValue && !string.IsNullOrWhiteSpace(result.Franchise))
-        {
-            try
-            {
-                var items = await SearchFranchise(result.Franchise);
-                if (items == null)
-                    result.FranchiseFailed = true;
-                else
-                {
-                    result.FranchiseItems = items;
-                    result.FranchiseTruncated = items.Count >= FranchiseLimit;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception)
-            {
-                result.FranchiseFailed = true;
-            }
-        }
-
-        // Ошибка одного из поисков важна только если итоговый MAL ID не найден.
-        // Если не удалось получить состав франшизы, MAL ID отдаём, но кешируем ненадолго.
-        if ((result.Failed && !result.MalId.HasValue) || result.FranchiseFailed)
+        // Ошибка одного из поисков важна только если тайтл не найден.
+        if (result.Failed && !result.Found)
             result.Lifetime = errorCacheLifetime;
 
         lock (cache)
@@ -199,6 +187,68 @@ public class TmdbMalController : BaseController
         }
 
         return result;
+    }
+
+    // Состав франшизы Shikimori: нужен, чтобы признать релизы других сезонов (у них свой MAL ID) частью этого тайтла.
+    // Запрашивается один раз на запись кеша; после ошибки повтор не раньше чем через errorCacheLifetime.
+    internal static async Task EnsureFranchise(LookupResult r)
+    {
+        if (r == null || !r.MalId.HasValue || string.IsNullOrWhiteSpace(r.Franchise) || r.FranchiseItems != null)
+            return;
+
+        if (r.FranchiseFailed && DateTime.UtcNow < r.FranchiseRetryAt)
+            return;
+
+        await r.FranchiseLock.WaitAsync();
+        try
+        {
+            if (r.FranchiseItems != null || (r.FranchiseFailed && DateTime.UtcNow < r.FranchiseRetryAt))
+                return;
+
+            List<FranchiseItem> items = null;
+            try
+            {
+                items = await SearchFranchise(r.Franchise);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+            }
+
+            if (items == null)
+            {
+                r.FranchiseFailed = true;
+                r.FranchiseRetryAt = DateTime.UtcNow.Add(errorCacheLifetime);
+            }
+            else
+            {
+                r.FranchiseFailed = false;
+                r.FranchiseItems = items;
+                r.FranchiseTruncated = items.Count >= FranchiseLimit;
+            }
+        }
+        finally
+        {
+            r.FranchiseLock.Release();
+        }
+    }
+
+    // Адрес страницы ivi без /seasonN из внешних ссылок Shikimori (kind=ivi) или null.
+    static string ParseIviBase(GqlAnime anime)
+    {
+        string url = anime.ExternalLinks?
+            .FirstOrDefault(l => string.Equals(l?.Kind, "ivi", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(l.Url))?
+            .Url;
+
+        if (url == null || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+            !(uri.Host.Equals("ivi.ru", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".ivi.ru", StringComparison.OrdinalIgnoreCase) ||
+              uri.Host.Equals("ivi.tv", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".ivi.tv", StringComparison.OrdinalIgnoreCase)))
+            return null;
+
+        return seasonSuffixRe.Replace($"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}".TrimEnd('/'), "");
     }
 
     static void AddQuery(List<string> queries, string value)
@@ -220,7 +270,7 @@ public class TmdbMalController : BaseController
     static async Task<(List<GqlAnime> Animes, bool Failed)> SearchShikimori(string query)
     {
         string gql = "query { animes(search: " + JsonSerializer.Serialize(query) +
-            ", limit: 20) { id malId name russian licenseNameRu english japanese synonyms kind franchise airedOn { year } } }";
+            ", limit: 20) { id malId name russian licenseNameRu english japanese synonyms kind franchise airedOn { year } externalLinks { kind url } } }";
         string postData = JsonSerializer.Serialize(new { query = gql });
 
         for (int attempt = 0; attempt < 2; attempt++)
@@ -401,6 +451,17 @@ public class TmdbMalController : BaseController
         public List<FranchiseItem> FranchiseItems { get; set; }
         public bool FranchiseTruncated { get; set; }
         public bool FranchiseFailed { get; set; }
+        public DateTime FranchiseRetryAt { get; set; }
+        public SemaphoreSlim FranchiseLock { get; } = new(1, 1);
+
+        // Данные для IviController: тайтл найден на Shikimori, аниме ли он, выходит ли, ссылка на ivi,
+        // id Shikimori из результатов поиска и использованные названия.
+        public bool Found { get; set; }
+        public bool IsAnime { get; set; }
+        public bool Ongoing { get; set; } = true;
+        public string IviBase { get; set; }
+        public HashSet<string> ShikiIds { get; } = new();
+        public List<string> Queries { get; } = new();
     }
 
     internal sealed class FranchiseItem
@@ -445,6 +506,7 @@ public class TmdbMalController : BaseController
 
     sealed class GqlAnime
     {
+        [JsonPropertyName("id")] public string Id { get; set; }
         [JsonPropertyName("malId")] public string MalId { get; set; }
         [JsonPropertyName("name")] public string Name { get; set; }
         [JsonPropertyName("russian")] public string Russian { get; set; }
@@ -455,6 +517,13 @@ public class TmdbMalController : BaseController
         [JsonPropertyName("kind")] public string Kind { get; set; }
         [JsonPropertyName("franchise")] public string Franchise { get; set; }
         [JsonPropertyName("airedOn")] public GqlDate AiredOn { get; set; }
+        [JsonPropertyName("externalLinks")] public List<GqlLink> ExternalLinks { get; set; }
+    }
+
+    sealed class GqlLink
+    {
+        [JsonPropertyName("kind")] public string Kind { get; set; }
+        [JsonPropertyName("url")] public string Url { get; set; }
     }
 
     sealed class GqlDate

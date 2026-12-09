@@ -517,14 +517,20 @@ public class TmdbIviController : BaseController
             if (year > 0 && ry > 0 && Math.Abs(ry - year) > 1)
                 continue;
 
-            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array || eps.GetArrayLength() != count)
+            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array)
+                continue;
+
+            // Выходящий сезон: в AniLiberty вышло k < count серий. Берём такой релиз только при точном совпадении года.
+            int have = eps.GetArrayLength();
+            bool partial = have >= 1 && have < count && ongoing && year > 0 && ry == year;
+            if (have != count && !partial)
                 continue;
 
             var names = new Dictionary<string, string>();
             var ordinals = new HashSet<int>();
             foreach (var e in eps.EnumerateArray())
             {
-                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > count)
+                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > have)
                     break;
 
                 ordinals.Add(ord);
@@ -534,7 +540,7 @@ public class TmdbIviController : BaseController
                     names[ord.ToString()] = name;
             }
 
-            if (ordinals.Count != count || names.Count * 5 < count * 4)
+            if (ordinals.Count != have || names.Count * 5 < have * 4)
                 continue;
 
             candidates.Add((ry, new IviResult { count = count, names = names }));

@@ -21,18 +21,11 @@ namespace TmdbProxy;
 // для остальных сериалов Shikimori не опрашивается.
 // ivi берётся только если у тайтла на Shikimori есть ссылка kind=ivi (externalLinks);
 // сам ivi не ищется. Если ivi не дал нужного числа серий, для аниме берутся названия AniLiberty
-// (релиз должен совпасть по id Shikimori, году и числу серий). Ответ: {"count": число серий на ivi, "names": {"номер": "название"}},
+// (релиз должен входить во франшизу тайтла по MAL ID (tmdbfix/mal) или совпасть по id Shikimori, а также по году и числу серий). Ответ: {"count": число серий на ivi, "names": {"номер": "название"}},
 // заглушки ivi («Серия N») в names не попадают. Пустой ответ: {"count":0,"names":{}}.
 public class TmdbIviController : BaseController
 {
-    const string ShikimoriGraphQlUrl = "https://shikimori.io/api/graphql";
-
-    // Правила API Shikimori: имя OAuth-приложения в User-Agent, не притворяться браузером,
-    // не больше 5 запросов в секунду.
-    static readonly IReadOnlyList<HeadersModel> shikimoriHeaders = HeadersModel.Init(
-        ("User-Agent", "SmShi"),
-        ("Accept", "application/json")
-    );
+    // Правила API Shikimori: не больше 5 запросов в секунду; лимитер общий с TmdbMalController.
     static readonly SemaphoreSlim shikimoriRateLock = new SemaphoreSlim(1, 1);
     static readonly TimeSpan shikimoriMinInterval = TimeSpan.FromMilliseconds(350);
     static DateTime shikimoriLastRequest = DateTime.MinValue;
@@ -61,7 +54,6 @@ public class TmdbIviController : BaseController
         RegexOptions.Compiled);
     static readonly Regex iviNumberedRe = new Regex(@"^\s*(\d+)\s*\.\s*(.*?)\s*$", RegexOptions.Compiled);
     static readonly Regex stubRe = new Regex(@"^\s*(Эпизод|Серия|Episode)\s*\d+\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    static readonly Regex seasonSuffixRe = new Regex(@"/season\d+/?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     [HttpGet]
     [Route("tmdbfix/ivi")]
@@ -128,7 +120,7 @@ public class TmdbIviController : BaseController
                 // ivi не дал серий нужной длины — пробуем AniLiberty (только аниме и только при известном числе серий).
                 if ((result == null || result.count == 0 || (count > 0 && result.count != count)) && isAnime && count > 0)
                 {
-                    var anil = await FindAniLiberty(count, year);
+                    var anil = await FindAniLiberty(tmdb_id, count, year);
                     if (anil != null)
                         result = anil;
                     else if (anilFailed)
@@ -151,8 +143,7 @@ public class TmdbIviController : BaseController
 
         lock (cache)
         {
-            if (cache.Count >= 1000)
-                cache.Clear();
+            Evict(cache, 1000);
 
             cache[key] = (json, DateTime.UtcNow.Add(lifetime));
         }
@@ -211,8 +202,7 @@ public class TmdbIviController : BaseController
 
         lock (seasonsCache)
         {
-            if (seasonsCache.Count >= 1000)
-                seasonsCache.Clear();
+            Evict(seasonsCache, 1000);
 
             seasonsCache[tmdb_id] = (json, DateTime.UtcNow.Add(lifetime));
         }
@@ -285,109 +275,48 @@ public class TmdbIviController : BaseController
     #endregion
 
     #region Shikimori
-    // Тайтл на Shikimori ищется по названиям TMDB (ru, оригинальное, en) с точным совпадением
-    // и годом ±1, как в модуле Lampac.Shikimori. Возвращает адрес страницы ivi без /seasonN
-    // или null, если это не аниме, тайтл не найден или ссылки на ivi нет.
+    // Все данные Shikimori (аниме ли тайтл, ссылка на ivi, id Shikimori из поиска, MAL ID, франшиза)
+    // берутся одним поиском в TmdbMalController.Resolve; здесь Shikimori не опрашивается.
+    // Возвращает адрес страницы ivi без /seasonN или null, если это не аниме, тайтл не найден или ссылки на ivi нет.
     async Task<string> FindIviBase(long tmdbId)
     {
-        var ru = await GetTmdbTv(tmdbId, "ru");
-        if (ru == null)
+        var info = await TmdbMalController.Resolve(tmdbId);
+        if (info == null || (info.Failed && !info.Found))
         {
             searchFailed = true;
             return null;
         }
 
-        if (!IsAnime(ru))
+        if (!info.IsAnime)
             return null;
 
         isAnime = true;
-        ongoing = IsOngoing(ru);
+        ongoing = info.Ongoing;
+        foreach (string id in info.ShikiIds)
+            shikiIds.Add(id);
+        titleQueries.AddRange(info.Queries);
 
-        string title = ru.Name, originalTitle = ru.OriginalName;
-        int year = !string.IsNullOrEmpty(ru.FirstAirDate) && ru.FirstAirDate.Length >= 4 && int.TryParse(ru.FirstAirDate[..4], out int y) ? y : 0;
-
-        var queries = new List<string>();
-        void add(string q)
-        {
-            if (!string.IsNullOrWhiteSpace(q) && !queries.Any(x => Normalize(x) == Normalize(q)))
-                queries.Add(q.Trim());
-        }
-
-        add(title);
-        add(originalTitle);
-        titleQueries.AddRange(queries);
-
-        bool englishAdded = false;
-        for (int i = 0; i < queries.Count; i++)
-        {
-            var found = await SearchShikimori(queries[i]);
-            if (found != null)
-                foreach (var f in found.Where(f => !string.IsNullOrEmpty(f.Id)))
-                    shikiIds.Add(f.Id);
-
-            var exact = found?.Where(a => queries.Any(q => IsTitleOf(q, a))).ToList();
-            var anime = exact == null ? null : SelectExact(exact, year);
-
-            if (anime == null)
-            {
-                // Английское название — только если русское и оригинальное не нашли тайтл.
-                if (i == queries.Count - 1 && !englishAdded)
-                {
-                    englishAdded = true;
-                    add((await GetTmdbTv(tmdbId, "en-US"))?.Name);
-                    foreach (var q in queries.Where(q => !titleQueries.Contains(q)))
-                        titleQueries.Add(q);
-                }
-
-                continue;
-            }
-
-            string url = anime.ExternalLinks?
-                .FirstOrDefault(l => string.Equals(l?.Kind, "ivi", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(l.Url))?
-                .Url;
-
-            if (url == null || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
-                !(uri.Host.Equals("ivi.ru", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".ivi.ru", StringComparison.OrdinalIgnoreCase) ||
-                  uri.Host.Equals("ivi.tv", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".ivi.tv", StringComparison.OrdinalIgnoreCase)))
-                return null;
-
-            return seasonSuffixRe.Replace($"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}".TrimEnd('/'), "");
-        }
-
-        return null;
+        return info.IviBase;
     }
 
-    async Task<List<GqlAnime>> SearchShikimori(string query)
+    // Вместо полной очистки кеша при переполнении: сначала удаляются просроченные записи,
+    // затем самые старые, пока не останется 3/4 лимита. Вызывать под lock кеша.
+    internal static void Evict<TKey, TValue>(Dictionary<TKey, (TValue, DateTime)> dict, int max)
     {
-        string gql = "query { animes(search: " + JsonSerializer.Serialize(query) +
-            ", limit: 20) { id name russian licenseNameRu english japanese synonyms kind airedOn { year } externalLinks { kind url } } }";
+        if (dict.Count < max)
+            return;
 
-        string postData = JsonSerializer.Serialize(new { query = gql });
+        var now = DateTime.UtcNow;
+        foreach (var k in dict.Where(x => x.Value.Item2 <= now).Select(x => x.Key).ToList())
+            dict.Remove(k);
 
-        for (int attempt = 0; attempt < 2; attempt++)
-        {
-            if (attempt > 0)
-                await Task.Delay(1500);
-
-            await ShikimoriThrottle();
-            var response = await Http.Post<GqlResponse>(
-                ShikimoriGraphQlUrl,
-                new StringContent(postData, Encoding.UTF8, "application/json"),
-                timeoutSeconds: 10,
-                headers: shikimoriHeaders,
-                useDefaultHeaders: false,
-                textJson: true,
-                disposeData: true);
-
-            if (response?.Data?.Animes != null)
-                return response.Data.Animes;
-        }
-
-        searchFailed = true;
-        return null;
+        int keep = max * 3 / 4;
+        if (dict.Count > keep)
+            foreach (var k in dict.OrderBy(x => x.Value.Item2).Take(dict.Count - keep).Select(x => x.Key).ToList())
+                dict.Remove(k);
     }
 
-    static async Task ShikimoriThrottle()
+    internal static async Task ShikimoriThrottle()
     {
         await shikimoriRateLock.WaitAsync();
         try
@@ -403,71 +332,16 @@ public class TmdbIviController : BaseController
             shikimoriRateLock.Release();
         }
     }
-
-    static GqlAnime SelectExact(List<GqlAnime> exact, int year)
-    {
-        var pool = year > 0 ? exact.Where(a => YearFits(a, year)).ToList() : exact;
-        if (pool.Count == 1)
-            return pool[0];
-
-        if (pool.Count == 0)
-            return null;
-
-        if (year > 0)
-        {
-            var sameYear = pool.Where(a => a.AiredOn?.Year == year).ToList();
-            if (sameYear.Count == 1)
-                return sameYear[0];
-
-            if (sameYear.Count > 1)
-                pool = sameYear;
-        }
-
-        var series = pool.Where(a => a.Kind == "tv" || a.Kind == "ona").ToList();
-        return series.Count == 1 ? series[0] : null;
-    }
-
-    static bool YearFits(GqlAnime a, int year)
-        => a.AiredOn?.Year == null || Math.Abs(a.AiredOn.Year.Value - year) <= 1;
-
-    static bool IsTitleOf(string q, GqlAnime a)
-        => Same(q, a.Russian) || Same(q, a.LicenseNameRu) || Same(q, a.Name) || Same(q, a.English) ||
-           Same(q, a.Japanese) || (a.Synonyms != null && a.Synonyms.Any(s => Same(q, s)));
-
-    static bool Same(string a, string b)
-        => !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) && Normalize(a) == Normalize(b);
-
-    // Регистр не важен, «ё» = «е», пунктуация и лишние пробелы не учитываются.
-    static string Normalize(string value)
-    {
-        var sb = new StringBuilder(value.Length);
-        bool space = false;
-        foreach (char raw in value.Trim().ToLowerInvariant())
-        {
-            char c = raw == 'ё' ? 'е' : raw;
-            if (char.IsLetterOrDigit(c))
-            {
-                if (space && sb.Length > 0)
-                    sb.Append(' ');
-                sb.Append(c);
-                space = false;
-            }
-            else
-                space = true;
-        }
-
-        return sb.ToString();
-    }
     #endregion
 
     #region TMDB
     static readonly string[] animeLanguages = { "ja", "zh", "ko" };
     static readonly Dictionary<string, (TmdbTvInfo Tv, DateTime ExpiresAt)> tmdbCache = new();
 
-    static bool IsOngoing(TmdbTvInfo tv)
+    internal static bool IsOngoing(TmdbTvInfo tv)
         => tv.NextEpisodeToAir != null || !(tv.Status == "Ended" || tv.Status == "Canceled");
 
-    static bool IsAnime(TmdbTvInfo tv)
+    internal static bool IsAnime(TmdbTvInfo tv)
     {
         if (tv == null || !animeLanguages.Contains(tv.OriginalLanguage))
             return false;
@@ -477,7 +351,7 @@ public class TmdbIviController : BaseController
     }
 
     // Кеш на тайтл (неделя для завершённых, 6 ч для выходящих): сезоны одного сериала используют один ответ.
-    static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
+    internal static async Task<TmdbTvInfo> GetTmdbTv(long tmdbId, string language)
     {
         string key = $"{tmdbId}:{language}";
         lock (tmdbCache)
@@ -504,8 +378,7 @@ public class TmdbIviController : BaseController
         {
             lock (tmdbCache)
             {
-                if (tmdbCache.Count >= 1000)
-                    tmdbCache.Clear();
+                Evict(tmdbCache, 1000);
 
                 tmdbCache[key] = (tv, DateTime.UtcNow.Add(IsOngoing(tv) ? ongoingLifetime : finishedLifetime));
             }
@@ -524,22 +397,107 @@ public class TmdbIviController : BaseController
     // Релиз AniLiberty подходит сезону, если одновременно: id Shikimori релиза найден в поиске Shikimori по названиям тайтла,
     // год релиза отличается от года сезона не больше чем на 1, ordinal серий — ровно 1..count и названия есть у 80% серий.
     // Если подходящих релизов не один — названия не отдаются (сопоставление неоднозначно).
-    async Task<IviResult> FindAniLiberty(int count, int year)
+    // Релиз AniLiberty принадлежит тайтлу, если его MAL ID входит во франшизу тайтла на Shikimori (tmdbfix/mal).
+    // Если MAL ID у релиза нет, состав франшизы неизвестен или обрезан (50 записей) — прежняя проверка по id Shikimori из поиска.
+    bool AcceptRelease(JsonElement release, HashSet<long> malIds, bool malComplete)
+    {
+        long? malId = null;
+        if (release.TryGetProperty("mal", out var ml) && ml.ValueKind == JsonValueKind.Object &&
+            ml.TryGetProperty("id", out var mid) && mid.ValueKind == JsonValueKind.Number && mid.TryGetInt64(out long mv))
+            malId = mv;
+
+        string shiki = release.TryGetProperty("shikimori", out var sh) && sh.ValueKind == JsonValueKind.Object && sh.TryGetProperty("id", out var sid)
+            ? (sid.ValueKind == JsonValueKind.Number ? sid.GetRawText() : sid.ValueKind == JsonValueKind.String ? sid.GetString() : null)
+            : null;
+
+        bool byMal = malIds != null && malId.HasValue && malIds.Contains(malId.Value);
+        bool rejectedByMal = malIds != null && malComplete && malId.HasValue && !malIds.Contains(malId.Value);
+        bool byShiki = shiki != null && shikiIds.Contains(shiki);
+        return byMal || (!rejectedByMal && byShiki);
+    }
+
+    async Task<IviResult> FindAniLiberty(long tmdbId, int count, int year)
     {
         if (shikiIds.Count == 0 || titleQueries.Count == 0)
             return null;
 
+        var malInfo = await TmdbMalController.Resolve(tmdbId);
+        await TmdbMalController.EnsureFranchise(malInfo);
+        HashSet<long> malIds = null;
+        if (malInfo != null && (malInfo.MalId.HasValue || (malInfo.FranchiseItems != null && malInfo.FranchiseItems.Count > 0)))
+        {
+            malIds = new HashSet<long>();
+            if (malInfo.MalId.HasValue)
+                malIds.Add(malInfo.MalId.Value);
+            if (malInfo.FranchiseItems != null)
+                foreach (var fi in malInfo.FranchiseItems)
+                    malIds.Add(fi.MalId);
+        }
+        bool malComplete = malInfo != null && !malInfo.FranchiseTruncated && !malInfo.FranchiseFailed && malInfo.FranchiseItems != null;
+
         var ids = new List<int>();
+        var franchiseIds = new List<int>();
+        int franchiseCalls = 0;
+        bool franchiseMatched = false; // во франшизе есть релиз тайтла (до фильтра по году)
+
         foreach (string q in titleQueries.Take(3))
         {
-            var search = await AniLibertyGet($"{AniLibertyApi}/app/search/releases?query={Uri.EscapeDataString(q)}");
+            var search = await AniLibertyGet($"{AniLibertyApi}/app/search/releases?query={Uri.EscapeDataString(q)}", AnilListTtl);
             if (search == null || search.RootElement.ValueKind != JsonValueKind.Array)
                 continue;
 
+            var found = new List<int>();
             foreach (var r in search.RootElement.EnumerateArray().Take(10))
-                if (r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out int n) && !ids.Contains(n))
-                    ids.Add(n);
+                if (r.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out int n) && !found.Contains(n))
+                    found.Add(n);
+
+            ids.AddRange(found.Where(n => !ids.Contains(n)));
+
+            // Франшиза: один запрос даёт все релизы тайтла с id Shikimori, вместо запроса каждого найденного релиза.
+            // Не больше 5 запросов франшиз на тайтл; ответы кешируются (anilCache), для других сезонов запросы не повторяются.
+            foreach (int sid in found)
+            {
+                if (franchiseMatched || franchiseCalls >= 5)
+                    break;
+
+                franchiseCalls++;
+                var fr = await AniLibertyGet($"{AniLibertyApi}/anime/franchises/release/{sid}", AnilListTtl);
+                if (fr == null || fr.RootElement.ValueKind != JsonValueKind.Array)
+                    continue;
+
+                foreach (var f in fr.RootElement.EnumerateArray())
+                {
+                    if (!f.TryGetProperty("franchise_releases", out var frs) || frs.ValueKind != JsonValueKind.Array)
+                        continue;
+
+                    foreach (var fx in frs.EnumerateArray())
+                    {
+                        if (!fx.TryGetProperty("release", out var rel) || rel.ValueKind != JsonValueKind.Object)
+                            continue;
+
+                        if (!AcceptRelease(rel, malIds, malComplete))
+                            continue;
+
+                        franchiseMatched = true;
+
+                        // Год есть уже в ответе франшизы: релизы не того года не запрашиваем отдельно.
+                        int fy = rel.TryGetProperty("year", out var fyv) && fyv.ValueKind == JsonValueKind.Number && fyv.TryGetInt32(out int fyn) ? fyn : 0;
+                        if (year > 0 && fy > 0 && Math.Abs(fy - year) > 1)
+                            continue;
+
+                        if (fx.TryGetProperty("release_id", out var rid) && rid.ValueKind == JsonValueKind.Number && rid.TryGetInt32(out int rn) && !franchiseIds.Contains(rn))
+                            franchiseIds.Add(rn);
+                    }
+                }
+            }
+
+            if (franchiseMatched)
+                break;
         }
+
+        // нет франшизы с нужным Shikimori ID — прежний перебор найденных релизов
+        if (franchiseMatched)
+            ids = franchiseIds;
 
         // Кандидаты: год релиза (0 — неизвестен) и названия. Год сезона TMDB сначала сравнивается точно,
         // допуск ±1 нужен только если точного совпадения нет (иначе релиз S1 с тем же числом серий подходит и для S2).
@@ -547,29 +505,32 @@ public class TmdbIviController : BaseController
 
         foreach (int id in ids)
         {
-            var doc = await AniLibertyGet($"{AniLibertyApi}/anime/releases/{id}");
+            var doc = await AniLibertyGet($"{AniLibertyApi}/anime/releases/{id}", AnilReleaseTtl);
             if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object)
                 continue;
 
             var root = doc.RootElement;
-            string shiki = root.TryGetProperty("shikimori", out var sh) && sh.ValueKind == JsonValueKind.Object && sh.TryGetProperty("id", out var sid)
-                ? (sid.ValueKind == JsonValueKind.Number ? sid.GetRawText() : sid.ValueKind == JsonValueKind.String ? sid.GetString() : null)
-                : null;
-            if (shiki == null || !shikiIds.Contains(shiki))
+            if (!AcceptRelease(root, malIds, malComplete))
                 continue;
 
             int ry = root.TryGetProperty("year", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetInt32(out int yv) ? yv : 0;
             if (year > 0 && ry > 0 && Math.Abs(ry - year) > 1)
                 continue;
 
-            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array || eps.GetArrayLength() != count)
+            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array)
+                continue;
+
+            // Выходящий сезон: в AniLiberty вышло k < count серий. Берём такой релиз только при точном совпадении года.
+            int have = eps.GetArrayLength();
+            bool partial = have >= 1 && have < count && ongoing && year > 0 && ry == year;
+            if (have != count && !partial)
                 continue;
 
             var names = new Dictionary<string, string>();
             var ordinals = new HashSet<int>();
             foreach (var e in eps.EnumerateArray())
             {
-                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > count)
+                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > have)
                     break;
 
                 ordinals.Add(ord);
@@ -579,7 +540,7 @@ public class TmdbIviController : BaseController
                     names[ord.ToString()] = name;
             }
 
-            if (ordinals.Count != count || names.Count * 5 < count * 4)
+            if (ordinals.Count != have || names.Count * 5 < have * 4)
                 continue;
 
             candidates.Add((ry, new IviResult { count = count, names = names }));
@@ -592,32 +553,43 @@ public class TmdbIviController : BaseController
         return pool.Count == 1 ? pool[0].Result : null;
     }
 
-    async Task<JsonDocument> AniLibertyGet(string url)
+    // Поиск и франшизы у вышедших тайтлов меняются редко (сутки), у выходящих — 6 часов;
+    // сами релизы вышедших тайтлов — неделя.
+    TimeSpan AnilListTtl => ongoing ? ongoingLifetime : TimeSpan.FromDays(1);
+    TimeSpan AnilReleaseTtl => ongoing ? ongoingLifetime : finishedLifetime;
+    static readonly TimeSpan anilErrorTtl = TimeSpan.FromMinutes(5);
+
+    // Ошибка ответа запоминается на 5 минут (null в кеше): при сбое или лимите AniLiberty запросы не повторяются подряд.
+    async Task<JsonDocument> AniLibertyGet(string url, TimeSpan ttl)
     {
         lock (anilCache)
         {
             if (anilCache.TryGetValue(url, out var c) && c.ExpiresAt > DateTime.UtcNow)
+            {
+                if (c.Doc == null)
+                    anilFailed = true;
+
                 return c.Doc;
+            }
         }
 
         string text = await Http.Get(url, timeoutSeconds: 10);
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            anilFailed = true;
-            return null;
-        }
 
-        JsonDocument doc;
-        try { doc = JsonDocument.Parse(text); }
-        catch (JsonException) { anilFailed = true; return null; }
+        JsonDocument doc = null;
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            try { doc = JsonDocument.Parse(text); }
+            catch (JsonException) { }
+        }
 
         lock (anilCache)
         {
-            if (anilCache.Count >= 500)
-                anilCache.Clear();
-
-            anilCache[url] = (doc, DateTime.UtcNow.Add(ongoingLifetime));
+            Evict(anilCache, 500);
+            anilCache[url] = (doc, DateTime.UtcNow.Add(doc == null ? anilErrorTtl : ttl));
         }
+
+        if (doc == null)
+            anilFailed = true;
 
         return doc;
     }
@@ -663,7 +635,7 @@ public class TmdbIviController : BaseController
         public Dictionary<string, string> names { get; set; } = new();
     }
 
-    sealed class TmdbTvInfo
+    internal sealed class TmdbTvInfo
     {
         [JsonPropertyName("name")] public string Name { get; set; }
         [JsonPropertyName("original_name")] public string OriginalName { get; set; }
@@ -676,7 +648,7 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("seasons")] public List<TmdbSeasonInfo> Seasons { get; set; }
     }
 
-    sealed class TmdbSeasonInfo
+    internal sealed class TmdbSeasonInfo
     {
         [JsonPropertyName("season_number")] public int SeasonNumber { get; set; }
         [JsonPropertyName("episode_count")] public int EpisodeCount { get; set; }
@@ -711,50 +683,15 @@ public class TmdbIviController : BaseController
         [JsonPropertyName("episode_number")] public int EpisodeNumber { get; set; }
     }
 
-    sealed class TmdbNamed
+    internal sealed class TmdbNamed
     {
         [JsonPropertyName("id")] public int Id { get; set; }
         [JsonPropertyName("name")] public string Name { get; set; }
     }
 
-    sealed class TmdbKeywords
+    internal sealed class TmdbKeywords
     {
         [JsonPropertyName("results")] public List<TmdbNamed> Results { get; set; }
-    }
-
-    sealed class GqlResponse
-    {
-        [JsonPropertyName("data")] public GqlData Data { get; set; }
-    }
-
-    sealed class GqlData
-    {
-        [JsonPropertyName("animes")] public List<GqlAnime> Animes { get; set; }
-    }
-
-    sealed class GqlAnime
-    {
-        [JsonPropertyName("id")] public string Id { get; set; }
-        [JsonPropertyName("name")] public string Name { get; set; }
-        [JsonPropertyName("russian")] public string Russian { get; set; }
-        [JsonPropertyName("licenseNameRu")] public string LicenseNameRu { get; set; }
-        [JsonPropertyName("english")] public string English { get; set; }
-        [JsonPropertyName("japanese")] public string Japanese { get; set; }
-        [JsonPropertyName("synonyms")] public List<string> Synonyms { get; set; }
-        [JsonPropertyName("kind")] public string Kind { get; set; }
-        [JsonPropertyName("airedOn")] public GqlDate AiredOn { get; set; }
-        [JsonPropertyName("externalLinks")] public List<GqlLink> ExternalLinks { get; set; }
-    }
-
-    sealed class GqlDate
-    {
-        [JsonPropertyName("year")] public int? Year { get; set; }
-    }
-
-    sealed class GqlLink
-    {
-        [JsonPropertyName("kind")] public string Kind { get; set; }
-        [JsonPropertyName("url")] public string Url { get; set; }
     }
     #endregion
 }

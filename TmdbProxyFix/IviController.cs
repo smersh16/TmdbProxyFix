@@ -523,6 +523,7 @@ public class TmdbIviController : BaseController
 
     // Релиз AniLiberty подходит сезону, если одновременно: id Shikimori релиза найден в поиске Shikimori по названиям тайтла,
     // год релиза отличается от года сезона не больше чем на 1, ordinal серий — ровно 1..count и названия есть у 80% серий.
+    // Для выходящего тайтла допустим релиз с меньшим числом серий (1..k, k < count) при точном совпадении года.
     // Если подходящих релизов не один — названия не отдаются (сопоставление неоднозначно).
     async Task<IviResult> FindAniLiberty(int count, int year)
     {
@@ -562,14 +563,20 @@ public class TmdbIviController : BaseController
             if (year > 0 && ry > 0 && Math.Abs(ry - year) > 1)
                 continue;
 
-            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array || eps.GetArrayLength() != count)
+            if (!root.TryGetProperty("episodes", out var eps) || eps.ValueKind != JsonValueKind.Array)
+                continue;
+
+            // Выходящий сезон: в AniLiberty вышло k < count серий. Берём такой релиз только при точном совпадении года.
+            int have = eps.GetArrayLength();
+            bool partial = have >= 1 && have < count && ongoing && year > 0 && ry == year;
+            if (have != count && !partial)
                 continue;
 
             var names = new Dictionary<string, string>();
             var ordinals = new HashSet<int>();
             foreach (var e in eps.EnumerateArray())
             {
-                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > count)
+                if (!e.TryGetProperty("ordinal", out var o) || o.ValueKind != JsonValueKind.Number || !o.TryGetInt32(out int ord) || ord < 1 || ord > have)
                     break;
 
                 ordinals.Add(ord);
@@ -579,7 +586,7 @@ public class TmdbIviController : BaseController
                     names[ord.ToString()] = name;
             }
 
-            if (ordinals.Count != count || names.Count * 5 < count * 4)
+            if (ordinals.Count != have || names.Count * 5 < have * 4)
                 continue;
 
             candidates.Add((ry, new IviResult { count = count, names = names }));
